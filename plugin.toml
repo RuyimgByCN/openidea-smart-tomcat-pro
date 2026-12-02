@@ -1,0 +1,317 @@
+id = "ruyimg.smart-tomcat-pro"
+name = "SmartTomcat Pro"
+version = "0.1.0"
+description = "1:1 port of JetBrains SmartTomcat Pro for OpenIDEA: unlimited multi-deployments (Directory, Exploded, WAR, IntelliJ Artifact), Tomcat Server Manager with in-IDE Apache Tomcat download and managed tomcat-users.xml, Guided Trusted Localhost HTTPS (mkcert / Local Dev CA), JDK selection, Maven & Gradle integration, session preservation, multiple instances, Services tool window, and live Java Debug & HotSwap."
+authors = ["ruyimg"]
+homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat-pro"
+license = "Apache-2.0"
+change-notes = "0.1.0 — Initial release: full SmartTomcat Pro parity for OpenIDEA (multi-deployment Directory/Exploded/WAR/Artifact, Tomcat Server Manager with Download Tomcat & Imported/Managed tomcat-users.xml, Guided Trusted Localhost HTTPS wizard, per-config JDK selector, Before Launch task pipeline, session preservation, multiple instances, deploy Tomcat webapps option, Services tool window, and bilingual EN/zh-CN UI)."
+categories = ["frameworks", "tools"]
+icon = "icons/tomcat_pro.svg"
+icon-dark = "icons/tomcat_pro_dark.svg"
+engines.openidea = "^1.14"
+wasm = "dist/plugin.wasm"
+activation = [
+  "on-view:smart-tomcat-pro",
+  "on-view:smart-tomcat-pro-services",
+  "on-command:*",
+  "on-file:**/WEB-INF/web.xml",
+  "on-file:**/pom.xml",
+  "on-file:**/build.gradle",
+  "on-file:**/build.gradle.kts",
+  "on-event:run-exited",
+  "on-event:settings-changed",
+  "on-startup-finished",
+]
+
+[capabilities]
+required = [
+  "project.read",
+  "storage",
+  "events",
+  "process:java",
+]
+optional = [
+  "build.read",
+  "clipboard",
+  "editor.read",
+  "net:127.0.0.1",
+  "net:localhost",
+]
+
+[[contributes.views]]
+id = "smart-tomcat-pro"
+title = "SmartTomcat Pro"
+icon = "icons/tomcat_pro.svg"
+location = "right"
+secondary = true
+web = "web/index.html"
+header = "none"
+
+[[contributes.views]]
+id = "smart-tomcat-pro-services"
+title = "SmartTomcat Pro"
+icon = "icons/tomcat_pro_service.svg"
+location = "services"
+
+[[contributes.statusBar]]
+id = "smart-tomcat-pro-status"
+text = "SmartTomcat Pro"
+tooltip = "SmartTomcat Pro Servers & Run Configurations"
+command = "open"
+align = "right"
+priority = 93
+
+[contributes.settings]
+title = "SmartTomcat Pro"
+schema = "settings.schema.json"
+
+[[contributes.runConfigurations]]
+files = [
+  "pom.xml",
+  "build.gradle",
+  "build.gradle.kts",
+  "settings.gradle",
+  "settings.gradle.kts",
+  "build.xml",
+  "src/main/webapp/WEB-INF/web.xml",
+  "WebContent/WEB-INF/web.xml",
+  "web/WEB-INF/web.xml",
+  "webapp/WEB-INF/web.xml",
+  ".project",
+  ".classpath",
+]
+
+[[contributes.providers]]
+kinds = ["gutter-actions"]
+languages = ["xml", "java", "kotlin"]
+
+# --- Commands ---
+
+[[contributes.commands]]
+id = "open"
+title = "SmartTomcat Pro: Open Panel"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "open-servers"
+title = "SmartTomcat Pro: Manage Tomcat Servers"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "add-server"
+title = "SmartTomcat Pro: Add Local Tomcat Server..."
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "download-tomcat"
+title = "SmartTomcat Pro: Download Apache Tomcat..."
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "detect-servers"
+title = "SmartTomcat Pro: Auto-Detect Tomcat Servers"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "new-config"
+title = "SmartTomcat Pro: New Run Configuration"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "import-idea-configs"
+title = "SmartTomcat Pro: Import IntelliJ IDEA Configurations"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "build-before-launch"
+title = "SmartTomcat Pro: Run Before-Launch Build"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "run-config"
+title = "SmartTomcat Pro: Run Configuration"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "debug-config"
+title = "SmartTomcat Pro: Debug Configuration"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "stop-config"
+title = "SmartTomcat Pro: Stop Tomcat Server"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "restart-config"
+title = "SmartTomcat Pro: Restart Tomcat Server"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "open-browser"
+title = "SmartTomcat Pro: Open Application URL in Browser"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "https-setup"
+title = "SmartTomcat Pro: Trusted Localhost HTTPS Setup..."
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "clean-cache"
+title = "SmartTomcat Pro: Clean Work & Temp Cache"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "refresh"
+title = "SmartTomcat Pro: Refresh Project & Servers"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "toggle-console-highlight"
+title = "SmartTomcat Pro: Toggle Console Log Highlighting"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "quick-run-here"
+title = "SmartTomcat Pro: Run Webapp Here"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "quick-debug-here"
+title = "SmartTomcat Pro: Debug Webapp Here"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "create-config-here"
+title = "SmartTomcat Pro: Create Configuration from Here"
+category = "SmartTomcat Pro"
+
+# --- Menus ---
+
+[[contributes.menus]]
+menu = "tools"
+command = "open"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-servers"
+
+[[contributes.menus]]
+menu = "tools"
+command = "add-server"
+
+[[contributes.menus]]
+menu = "tools"
+command = "download-tomcat"
+
+[[contributes.menus]]
+menu = "tools"
+command = "detect-servers"
+
+[[contributes.menus]]
+menu = "tools"
+command = "new-config"
+
+[[contributes.menus]]
+menu = "tools"
+command = "import-idea-configs"
+
+[[contributes.menus]]
+menu = "tools"
+command = "https-setup"
+
+[[contributes.menus]]
+menu = "tools"
+command = "build-before-launch"
+
+[[contributes.menus]]
+menu = "tools"
+command = "refresh"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "quick-run-here"
+submenu = "SmartTomcat Pro"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "quick-debug-here"
+submenu = "SmartTomcat Pro"
+
+[[contributes.menus]]
+menu = "projectView.context"
+command = "create-config-here"
+submenu = "SmartTomcat Pro"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "quick-run-here"
+submenu = "SmartTomcat Pro"
+when = "editorLang == xml || editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "quick-debug-here"
+submenu = "SmartTomcat Pro"
+when = "editorLang == xml || editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "create-config-here"
+submenu = "SmartTomcat Pro"
+when = "editorLang == xml || editorLang == java || editorLang == kotlin"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-pro-services"
+command = "run-config"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-pro-services"
+command = "debug-config"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-pro-services"
+command = "stop-config"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-pro-services"
+command = "restart-config"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-pro-services"
+command = "open-browser"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-pro-services"
+command = "clean-cache"
+when = "viewItemKind == config"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-pro-services"
+command = "refresh"
+
+[[contributes.menus]]
+menu = "viewItem.context"
+view = "smart-tomcat-pro-services"
+command = "open"
+
+# --- Keymaps ---
+
+[[contributes.keymaps]]
+command = "open"
+key = "Ctrl+Alt+Shift+T"
+mac = "Meta+Alt+Shift+T"

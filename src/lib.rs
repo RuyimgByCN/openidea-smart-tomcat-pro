@@ -1,0 +1,2513 @@
+pub mod console_rules;
+pub mod gutter;
+pub mod launcher;
+pub mod model;
+pub mod scanner;
+pub mod services;
+pub mod xml_gen;
+
+use crate::console_rules::smart_tomcat_console_rules;
+use crate::gutter::compute_gutter_actions;
+use crate::launcher::{
+    build_before_launch, build_java_boot_args, clean_cache, default_tomcat_install_dir,
+    detect_jdks, detect_servers, download_tomcat, effective_catalina_base, ensure_launcher_jar,
+    https_setup, https_status, list_files_in_dir, list_tomcat_versions, materialize_config,
+    preview_config, probe_server, read_logs, read_tomcat_users, stop_server, write_launch_spec,
+};
+use crate::model::{
+    BeforeLaunchTask, BeforeLaunchTaskKind, BeforeLaunchTaskSpec, DependencyCoord,
+    DeploymentKind, DeploymentLaunchSpec, DeploymentPreview, DeploymentSpec, JdkInfo, LaunchSpec,
+    PreviewResult, ProjectScan, RunningSession, SmartTomcatProConfig, TomcatServer, TomcatUser,
+    build_all_app_urls, build_app_url, build_deployment_url, context_xml_filename,
+    filter_safe_launch_env, normalize_context_path, sanitize_config_id, stable_hash_hex,
+    validate_config,
+};
+use crate::scanner::{
+    collect_build_dependencies, find_artifact_for_path, import_idea_smart_tomcat_configs,
+    relative_path, scan_project_artifacts,
+};
+use crate::services::{build_status_bar, render_service_details, render_services_view};
+use crate::xml_gen::{
+    generate_context_xml_preview, generate_tomcat_users_xml_preview, summarize_server_xml_ports,
+};
+
+use openidea_plugin::details::{Details, Tab};
+use openidea_plugin::language_features::{Document as LangDoc, GutterAction, LanguageFeatures};
+use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
+use openidea_plugin::{
+    Context, Debugger, Error, Event, EventKind, Invocation, LaunchConfigurations,
+    NotificationLevel, PickItem, Plugin, PluginLaunchConfiguration, PluginRunConfiguration,
+    Project, host, register_plugin,
+};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+const STORAGE_SERVERS_KEY: &str = "smartTomcatPro.servers.v1";
+const STORAGE_CONFIGS_KEY: &str = "smartTomcatPro.configs.v1";
+const STORAGE_CONSOLE_HIGHLIGHT_KEY: &str = "smartTomcatPro.consoleHighlightOverride";
+const STORAGE_CONFIGURE_TIP_DISMISSED_KEY: &str = "smartTomcatPro.configureTipDismissed";
+const STATUS_BAR_ID: &str = "smart-tomcat-pro-status";
+const RUNNER_CONFIG_ID: &str = "smart-tomcat-pro-runner";
+
+#[derive(Default)]
+pub struct SmartTomcatProPlugin {
+    servers: Vec<TomcatServer>,
+    configs: Vec<SmartTomcatProConfig>,
+    jdks: Vec<JdkInfo>,
+    sessions: Vec<RunningSession>,
+    scans: BTreeMap<String, ProjectScan>,
+    previews: BTreeMap<String, PreviewResult>,
+    logs_cache: BTreeMap<String, String>,
+    console_highlight_override: Option<bool>,
+    configure_tip_dismissed: bool,
+    pending_panel_action: Option<Value>,
+    last_project_root: Option<String>,
+    next_seq: u64,
+    storage_loaded: bool,
+}
+
+fn effective_locale() -> String {
+    match host::setting_string("language").as_deref() {
+        Some("zh-CN") => "zh-CN".to_owned(),
+        Some("en") => "en".to_owned(),
+        _ => host::locale(),
+    }
+}
+
+fn is_zh_locale(locale: &str) -> bool {
+    locale.to_ascii_lowercase().starts_with("zh")
+}
+
+fn is_zh() -> bool {
+    is_zh_locale(&effective_locale())
+}
+
+impl SmartTomcatProPlugin {
+    fn ensure_storage_loaded(&mut self) {
+        if self.storage_loaded {
+            return;
+        }
+        self.storage_loaded = true;
+        if let Ok(Some(raw)) = host::storage::get(STORAGE_SERVERS_KEY)
+            && let Ok(list) = serde_json::from_str::<Vec<TomcatServer>>(&raw)
+        {
+            self.servers = list;
+        }
+        if let Ok(Some(raw)) = host::storage::get(STORAGE_CONFIGS_KEY)
+            && let Ok(list) = serde_json::from_str::<Vec<SmartTomcatProConfig>>(&raw)
+        {
+            self.configs = list;
+        }
+        if let Ok(Some(raw)) = host::storage::get(STORAGE_CONSOLE_HIGHLIGHT_KEY) {
+            self.console_highlight_override = match raw.as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+        if let Ok(Some(raw)) = host::storage::get(STORAGE_CONFIGURE_TIP_DISMISSED_KEY) {
+            self.configure_tip_dismissed = raw == "true";
+        }
+    }
+
+    fn persist_servers(&self) {
+        if let Ok(raw) = serde_json::to_string(&self.servers) {
+            let _ = host::storage::set(STORAGE_SERVERS_KEY, &raw);
+        }
+    }
+
+    fn persist_configs(&self) {
+        if let Ok(raw) = serde_json::to_string(&self.configs) {
+            let _ = host::storage::set(STORAGE_CONFIGS_KEY, &raw);
+        }
+    }
+
+    fn persist_console_override(&self) {
+        match self.console_highlight_override {
+            Some(v) => {
+                let _ = host::storage::set(
+                    STORAGE_CONSOLE_HIGHLIGHT_KEY,
+                    if v { "true" } else { "false" },
+                );
+            }
+            None => {
+                let _ = host::storage::delete(STORAGE_CONSOLE_HIGHLIGHT_KEY);
+            }
+        }
+    }
+
+    fn is_console_highlighting_enabled(&self) -> bool {
+        self.console_highlight_override
+            .unwrap_or_else(|| host::setting_bool("consoleHighlighting").unwrap_or(true))
+    }
+
+    fn sync_console_rules(&self) {
+        if self.is_console_highlighting_enabled() {
+            let _ = host::set_console_rules(&smart_tomcat_console_rules());
+        } else {
+            let _ = host::set_console_rules(&[]);
+        }
+    }
+
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next_seq += 1;
+        format!("{prefix}-{}", self.next_seq)
+    }
+
+    fn resolve_project(&mut self, ctx: Option<&Invocation<'_>>) -> Option<Project> {
+        if let Some(c) = ctx
+            && let Some(p) = c.project()
+        {
+            if let Ok(root) = p.root() {
+                self.last_project_root = Some(root);
+            }
+            return Some(p);
+        }
+        if let Some(c) = ctx
+            && let Some(ed) = c.editor()
+            && let Some(p) = host::project_of(&ed.path())
+        {
+            if let Ok(root) = p.root() {
+                self.last_project_root = Some(root);
+            }
+            return Some(p);
+        }
+        if let Ok(list) = host::projects()
+            && let Some(first) = list.into_iter().next()
+        {
+            if let Ok(root) = first.root() {
+                self.last_project_root = Some(root);
+            }
+            return Some(first);
+        }
+        None
+    }
+
+    fn current_project_root(&self) -> String {
+        if let Some(root) = &self.last_project_root {
+            return root.clone();
+        }
+        if let Ok(list) = host::projects()
+            && let Some(first) = list.into_iter().next()
+            && let Ok(root) = first.root()
+        {
+            return root;
+        }
+        String::new()
+    }
+
+    fn ensure_scanned(&mut self, ctx: Option<&Invocation<'_>>, force: bool) -> Option<String> {
+        let project = self.resolve_project(ctx)?;
+        let root = project.root().ok()?;
+        let auto_detect = host::setting_bool("autoDetectWebapps").unwrap_or(true);
+        if force || !self.scans.contains_key(&root) {
+            let scan = scan_project_artifacts(&project, auto_detect);
+            self.scans.insert(root.clone(), scan);
+        }
+        Some(root)
+    }
+
+    fn ensure_jdks_loaded(&mut self, project: Option<&Project>, force: bool) {
+        if (force || self.jdks.is_empty())
+            && let Ok(list) = detect_jdks(project)
+        {
+            self.jdks = list;
+        }
+    }
+
+    fn configs_for_root(&self, root: &str) -> Vec<SmartTomcatProConfig> {
+        if root.is_empty() {
+            return self.configs.clone();
+        }
+        self.configs
+            .iter()
+            .filter(|c| c.project_root.is_empty() || c.project_root == root)
+            .cloned()
+            .collect()
+    }
+
+    fn default_server(&self) -> Option<&TomcatServer> {
+        self.servers
+            .iter()
+            .find(|s| s.is_default)
+            .or_else(|| self.servers.first())
+    }
+
+    fn sync_ui_surfaces(&mut self, root: Option<&str>) {
+        let active_root = root
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.current_project_root());
+        let cfgs = self.configs_for_root(&active_root);
+        let (item, menu) = build_status_bar(&cfgs, &self.sessions, is_zh());
+        let _ = host::set_status_item_menu(STATUS_BAR_ID, &item, &menu);
+        host::refresh_view("smart-tomcat-pro-services");
+        self.push_snapshot_to_webview(&active_root);
+    }
+
+    fn push_snapshot_to_webview(&self, root: &str) {
+        let snapshot = self.build_snapshot_json(root);
+        let _ = host::post_view_message(
+            "smart-tomcat-pro",
+            &json!({
+                "op": "snapshot",
+                "locale": effective_locale(),
+                "snapshot": snapshot,
+            })
+            .to_string(),
+        );
+    }
+
+    fn open_webview_tab(&mut self, tab: &str, extra: Value, ctx: Option<&Invocation<'_>>) {
+        let root = self
+            .ensure_scanned(ctx, false)
+            .unwrap_or_else(|| self.current_project_root());
+        let payload = json!({
+            "tab": tab,
+            "extra": extra,
+        });
+        self.pending_panel_action = Some(payload);
+        let _ = host::reveal_view("smart-tomcat-pro");
+        let snapshot = self.build_snapshot_json(&root);
+        let _ = host::post_view_message(
+            "smart-tomcat-pro",
+            &json!({
+                "op": "open-tab",
+                "tab": tab,
+                "extra": extra,
+                "locale": effective_locale(),
+                "snapshot": snapshot,
+            })
+            .to_string(),
+        );
+    }
+
+    fn build_snapshot_json(&self, root: &str) -> Value {
+        let scan = self.scans.get(root).cloned().unwrap_or_else(|| ProjectScan {
+            project_root: root.to_owned(),
+            ..Default::default()
+        });
+        let configs = self.configs_for_root(root);
+        let plugin_dir = host::fs::plugin_dir().unwrap_or_default();
+        let tomcat_install_dir = if plugin_dir.is_empty() {
+            String::new()
+        } else {
+            default_tomcat_install_dir(&plugin_dir)
+        };
+
+        let previews_with_fallback: BTreeMap<String, Value> = configs
+            .iter()
+            .map(|c| {
+                let server = self.servers.iter().find(|s| s.id == c.server_id);
+                let catalina_base = if plugin_dir.is_empty() {
+                    c.catalina_base.clone()
+                } else {
+                    effective_catalina_base(&plugin_dir, c, &c.project_root)
+                };
+                if let Some(p) = self.previews.get(&c.id) {
+                    (
+                        c.id.clone(),
+                        json!({
+                            "serverXml": p.server_xml,
+                            "tomcatUsersXml": p.tomcat_users_xml,
+                            "contextXml": p.context_xml,
+                            "contextFileName": p.context_file_name,
+                            "catalinaBase": p.catalina_base,
+                            "deployments": p.deployments,
+                            "classesDirs": p.classes_dirs,
+                            "jarFiles": p.jar_files,
+                            "missingArtifacts": p.missing_artifacts,
+                            "portsSummary": summarize_server_xml_ports(c),
+                        }),
+                    )
+                } else {
+                    let spec = self.build_launch_spec(
+                        c,
+                        server,
+                        &catalina_base,
+                        &scan,
+                        None,
+                        false,
+                    );
+                    let dep_previews: Vec<DeploymentPreview> = spec
+                        .deployments
+                        .iter()
+                        .map(|d| DeploymentPreview {
+                            id: d.id.clone(),
+                            name: d.name.clone(),
+                            kind: d.kind.clone(),
+                            context_path: d.context_path.clone(),
+                            context_file_name: context_xml_filename(&d.context_path),
+                            doc_base: d.source_path.clone(),
+                            context_xml: generate_context_xml_preview(&spec, d, &[], &[]),
+                            classes_dirs: vec![],
+                            jar_files: vec![],
+                            missing_artifacts: vec![],
+                        })
+                        .collect();
+                    let first_ctx = dep_previews
+                        .first()
+                        .map(|d| d.context_xml.clone())
+                        .unwrap_or_default();
+                    let first_name = dep_previews
+                        .first()
+                        .map(|d| d.context_file_name.clone())
+                        .unwrap_or_else(|| "ROOT.xml".to_owned());
+                    let users_xml = server
+                        .map(|s| generate_tomcat_users_xml_preview(&s.imported_users, &s.managed_users))
+                        .unwrap_or_default();
+                    (
+                        c.id.clone(),
+                        json!({
+                            "serverXml": "",
+                            "tomcatUsersXml": users_xml,
+                            "contextXml": first_ctx,
+                            "contextFileName": first_name,
+                            "catalinaBase": catalina_base,
+                            "deployments": dep_previews,
+                            "classesDirs": [],
+                            "jarFiles": [],
+                            "missingArtifacts": [],
+                            "portsSummary": summarize_server_xml_ports(c),
+                        }),
+                    )
+                }
+            })
+            .collect();
+
+        json!({
+            "projectRoot": root,
+            "projectName": scan.project_name,
+            "buildTool": scan.build_tool,
+            "servers": self.servers,
+            "jdks": self.jdks,
+            "configs": configs,
+            "sessions": self.sessions,
+            "detectedArtifacts": scan.artifacts,
+            "modulePaths": scan.module_paths,
+            "previews": previews_with_fallback,
+            "pluginDir": plugin_dir,
+            "tomcatInstallDir": tomcat_install_dir,
+            "configureTipDismissed": self.configure_tip_dismissed,
+            "defaults": {
+                "httpPort": host::setting_number("defaultHttpPort").map(|n| n as u16).unwrap_or(8080),
+                "adminPort": host::setting_number("defaultAdminPort").map(|n| n as u16).unwrap_or(8005),
+                "vmOptions": host::setting_string("defaultVmOptions").unwrap_or_else(|| "-Dfile.encoding=UTF-8".to_owned()),
+                "openBrowser": host::setting_bool("autoOpenBrowser").unwrap_or(false),
+                "beforeLaunchBuild": host::setting_string("defaultBeforeLaunchBuild").unwrap_or_else(|| "auto".to_owned()),
+            }
+        })
+    }
+
+    fn resolve_module_key(&self, scan: &ProjectScan, module_path: &str) -> Option<String> {
+        scan.artifacts
+            .iter()
+            .find(|w| w.module_path == module_path && !w.module_key.is_empty())
+            .map(|w| w.module_key.clone())
+    }
+
+    fn build_launch_spec(
+        &self,
+        cfg: &SmartTomcatProConfig,
+        server: Option<&TomcatServer>,
+        catalina_base: &str,
+        scan: &ProjectScan,
+        project: Option<&Project>,
+        apply_env_in_child: bool,
+    ) -> LaunchSpec {
+        let (_, child_env_overrides) = filter_safe_launch_env(&cfg.env_vars);
+
+        let mut dep_cache: BTreeMap<String, Vec<DependencyCoord>> = BTreeMap::new();
+        let mut all_deps = Vec::new();
+        let mut dep_specs = Vec::new();
+
+        for dep in cfg.active_deployments() {
+            let mod_path = if dep.module_path.trim().is_empty() {
+                ".".to_owned()
+            } else {
+                dep.module_path.clone()
+            };
+            let deps = if let Some(cached) = dep_cache.get(&mod_path) {
+                cached.clone()
+            } else if let Some(p) = project
+                && dep.kind == DeploymentKind::Directory
+            {
+                let mod_key = if !dep.module_key.is_empty() {
+                    Some(dep.module_key.clone())
+                } else {
+                    self.resolve_module_key(scan, &mod_path)
+                };
+                let resolved = collect_build_dependencies(p, mod_key.as_deref(), &mod_path);
+                dep_cache.insert(mod_path.clone(), resolved.clone());
+                resolved
+            } else {
+                Vec::new()
+            };
+            if all_deps.is_empty() && !deps.is_empty() {
+                all_deps = deps.clone();
+            }
+            dep_specs.push(DeploymentLaunchSpec {
+                id: dep.id.clone(),
+                active: dep.active,
+                kind: dep.kind.as_str().to_owned(),
+                name: dep.name.clone(),
+                source_path: dep.source_path.clone(),
+                context_path: normalize_context_path(&dep.context_path),
+                module_path: mod_path,
+                context_xml_path: dep.context_xml_path.clone(),
+                dependencies: deps,
+            });
+        }
+
+        let primary_mod_path = cfg
+            .primary_deployment()
+            .map(|d| d.module_path.clone())
+            .unwrap_or_else(|| ".".to_owned());
+        let sibling_modules: Vec<String> = scan
+            .module_paths
+            .iter()
+            .filter(|m| *m != &primary_mod_path)
+            .cloned()
+            .collect();
+
+        let task_specs: Vec<BeforeLaunchTaskSpec> = cfg
+            .before_launch_tasks
+            .iter()
+            .map(|t| BeforeLaunchTaskSpec {
+                id: t.id.clone(),
+                enabled: t.enabled,
+                kind: t.kind.as_str().to_owned(),
+                label: t.label.clone(),
+                module_path: if t.module_path.is_empty() {
+                    primary_mod_path.clone()
+                } else {
+                    t.module_path.clone()
+                },
+                goal_or_task: t.goal_or_task.clone(),
+            })
+            .collect();
+
+        let before_launch_mode = if cfg.before_launch_tasks.is_empty() {
+            "none".to_owned()
+        } else {
+            match scan.build_tool.as_str() {
+                "maven" => "maven-compile".to_owned(),
+                "gradle" => "gradle-classes".to_owned(),
+                _ => "auto".to_owned(),
+            }
+        };
+
+        LaunchSpec {
+            config_id: cfg.id.clone(),
+            config_name: cfg.name.clone(),
+            project_root: cfg.project_root.clone(),
+            tomcat_home: server.map(|s| s.tomcat_home.clone()).unwrap_or_default(),
+            major_version: server.map(|s| s.major_version).unwrap_or(10),
+            catalina_base: catalina_base.to_owned(),
+            module_path: primary_mod_path,
+            http_port: cfg.http_port,
+            admin_port: cfg.admin_port,
+            ajp_enabled: cfg.ajp_enabled,
+            ajp_port: cfg.ajp_port,
+            ssl_port: cfg.ssl_port,
+            ssl_enabled: cfg.ssl_enabled,
+            ssl_keystore_path: cfg.ssl_keystore_path.clone(),
+            ssl_keystore_pass: cfg.ssl_keystore_pass.clone(),
+            ssl_keystore_alias: cfg.ssl_keystore_alias.clone(),
+            uri_encoding: if cfg.uri_encoding.trim().is_empty() {
+                "UTF-8".to_owned()
+            } else {
+                cfg.uri_encoding.trim().to_owned()
+            },
+            vm_options_list: crate::model::parse_vm_options(&cfg.vm_options),
+            extra_classpath: cfg.extra_classpath.clone(),
+            reloadable: cfg.reloadable,
+            allow_linking: cfg.allow_linking,
+            caching_allowed: cfg.caching_allowed,
+            cache_max_size: if cfg.cache_max_size > 0 {
+                cfg.cache_max_size
+            } else {
+                102400
+            },
+            deploy_tomcat_apps: cfg.deploy_tomcat_apps,
+            preserve_sessions: cfg.preserve_sessions,
+            clean_work_dir: cfg.clean_work_dir,
+            include_provided: cfg.include_provided,
+            preserve_custom_conf: cfg.preserve_custom_conf,
+            jre_home: cfg.jre_home.clone(),
+            before_launch_build: before_launch_mode,
+            before_launch_tasks: task_specs,
+            deployments: dep_specs,
+            managed_users: server.map(|s| s.managed_users.clone()).unwrap_or_default(),
+            dependencies: all_deps,
+            sibling_modules,
+            env_vars: cfg.env_vars.clone(),
+            pass_parent_envs: cfg.pass_parent_envs,
+            apply_env_in_child,
+            open_browser: cfg.open_browser,
+            app_url: build_app_url(cfg),
+            child_env_overrides,
+        }
+    }
+
+    fn prepare_spec_for_config(
+        &self,
+        cfg: &SmartTomcatProConfig,
+        project: Option<&Project>,
+        root: &str,
+        apply_env_in_child: bool,
+    ) -> Result<(TomcatServer, String, LaunchSpec), Error> {
+        let server = self
+            .servers
+            .iter()
+            .find(|s| s.id == cfg.server_id)
+            .or_else(|| self.default_server())
+            .cloned()
+            .ok_or_else(|| {
+                Error::Failed(if is_zh() {
+                    "请先添加、探测或下载一个 Apache Tomcat 服务器。".into()
+                } else {
+                    "Configure, auto-detect, or download an Apache Tomcat server first.".into()
+                })
+            })?;
+
+        let plugin_dir = host::fs::plugin_dir()?;
+        let eff_root = if cfg.project_root.is_empty() {
+            root.to_owned()
+        } else {
+            cfg.project_root.clone()
+        };
+        let catalina_base = effective_catalina_base(&plugin_dir, cfg, &eff_root);
+        let scan = self.scans.get(&eff_root).cloned().unwrap_or_default();
+        let spec = self.build_launch_spec(
+            cfg,
+            Some(&server),
+            &catalina_base,
+            &scan,
+            project,
+            apply_env_in_child,
+        );
+        Ok((server, catalina_base, spec))
+    }
+
+    fn upsert_server_from_probe(
+        &mut self,
+        probe: crate::model::ProbeResult,
+        managed_override: Option<bool>,
+    ) -> TomcatServer {
+        if let Some(existing) = self
+            .servers
+            .iter_mut()
+            .find(|s| s.tomcat_home == probe.tomcat_home)
+        {
+            existing.version = probe.version;
+            existing.major_version = probe.major_version;
+            existing.is_tomee = probe.is_tomee;
+            existing.default_http_port = probe.default_http_port;
+            existing.default_admin_port = probe.default_admin_port;
+            existing.imported_users = probe.imported_users;
+            if let Some(m) = managed_override {
+                existing.managed_install = m;
+            } else if probe.managed_install {
+                existing.managed_install = true;
+            }
+            let cloned = existing.clone();
+            self.persist_servers();
+            return cloned;
+        }
+
+        let is_first = self.servers.is_empty();
+        let id = format!("srv-{}", &stable_hash_hex(&probe.tomcat_home)[..10]);
+        let srv = TomcatServer {
+            id,
+            name: probe.name,
+            tomcat_home: probe.tomcat_home,
+            version: probe.version,
+            major_version: probe.major_version,
+            is_tomee: probe.is_tomee,
+            default_http_port: probe.default_http_port,
+            default_admin_port: probe.default_admin_port,
+            is_default: is_first,
+            managed_install: managed_override.unwrap_or(probe.managed_install),
+            imported_users: probe.imported_users,
+            managed_users: Vec::new(),
+        };
+        self.servers.push(srv.clone());
+        self.persist_servers();
+        srv
+    }
+
+    fn create_default_config_for_root(
+        &mut self,
+        root: &str,
+        target_path: Option<&str>,
+    ) -> SmartTomcatProConfig {
+        let scan = self.scans.get(root).cloned().unwrap_or_default();
+        let artifact = target_path
+            .and_then(|p| find_artifact_for_path(&scan, p))
+            .or_else(|| {
+                scan.artifacts
+                    .iter()
+                    .find(|a| a.kind == DeploymentKind::Directory)
+                    .cloned()
+            })
+            .or_else(|| scan.artifacts.first().cloned());
+
+        let default_http = host::setting_number("defaultHttpPort")
+            .map(|n| n as u16)
+            .filter(|&p| p > 0)
+            .unwrap_or(8080);
+        let default_admin = host::setting_number("defaultAdminPort")
+            .map(|n| n as u16)
+            .unwrap_or(8005);
+        let default_vm = host::setting_string("defaultVmOptions")
+            .unwrap_or_else(|| "-Dfile.encoding=UTF-8".to_owned());
+        let open_browser = host::setting_bool("autoOpenBrowser").unwrap_or(false);
+        let before_raw = host::setting_string("defaultBeforeLaunchBuild")
+            .unwrap_or_else(|| "auto".to_owned());
+
+        let base_name = artifact
+            .as_ref()
+            .map(|w| w.name.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!scan.project_name.is_empty()).then(|| scan.project_name.clone()))
+            .unwrap_or_else(|| "Tomcat".to_owned());
+
+        let mut candidate_name = format!("Tomcat: {base_name}");
+        let mut idx = 2usize;
+        while self
+            .configs
+            .iter()
+            .any(|c| c.project_root == root && c.name == candidate_name)
+        {
+            candidate_name = format!("Tomcat: {base_name} ({idx})");
+            idx += 1;
+        }
+
+        let id = self.next_id("cfg");
+        let dep_id = self.next_id("dep");
+        let task_id = self.next_id("task");
+        let server_id = self
+            .default_server()
+            .map(|s| s.id.clone())
+            .unwrap_or_default();
+
+        let dep = match artifact {
+            Some(art) => DeploymentSpec {
+                id: dep_id,
+                active: true,
+                kind: art.kind,
+                name: art.name,
+                source_path: art.source_path,
+                context_path: normalize_context_path(&art.suggested_context_path),
+                module_path: art.module_path,
+                module_key: art.module_key,
+                artifact_id: art.id,
+                context_xml_path: String::new(),
+            },
+            None => DeploymentSpec {
+                id: dep_id,
+                active: true,
+                kind: DeploymentKind::Directory,
+                name: base_name.clone(),
+                source_path: "src/main/webapp".to_owned(),
+                context_path: "/".to_owned(),
+                module_path: ".".to_owned(),
+                module_key: String::new(),
+                artifact_id: String::new(),
+                context_xml_path: String::new(),
+            },
+        };
+
+        let before_launch_tasks = BeforeLaunchTaskKind::from_legacy_build(&before_raw)
+            .map(|kind| {
+                vec![BeforeLaunchTask {
+                    id: task_id,
+                    enabled: true,
+                    kind: kind.clone(),
+                    label: match kind {
+                        BeforeLaunchTaskKind::AutoBuild => "Build".to_owned(),
+                        BeforeLaunchTaskKind::MavenGoal => "Maven compile".to_owned(),
+                        BeforeLaunchTaskKind::GradleTask => "Gradle classes".to_owned(),
+                        BeforeLaunchTaskKind::CleanWork => "Clean work dir".to_owned(),
+                    },
+                    module_path: dep.module_path.clone(),
+                    goal_or_task: match kind {
+                        BeforeLaunchTaskKind::MavenGoal => "compile".to_owned(),
+                        BeforeLaunchTaskKind::GradleTask => "classes".to_owned(),
+                        _ => String::new(),
+                    },
+                }]
+            })
+            .unwrap_or_default();
+
+        let cfg = SmartTomcatProConfig {
+            id,
+            name: candidate_name,
+            project_root: root.to_owned(),
+            server_id,
+            jre_home: String::new(),
+            catalina_base: String::new(),
+            http_port: default_http,
+            admin_port: default_admin,
+            ajp_enabled: false,
+            ajp_port: 8009,
+            ssl_enabled: false,
+            ssl_port: 8443,
+            ssl_keystore_path: String::new(),
+            ssl_keystore_pass: String::new(),
+            ssl_keystore_alias: String::new(),
+            uri_encoding: "UTF-8".to_owned(),
+            vm_options: default_vm,
+            env_vars: BTreeMap::new(),
+            pass_parent_envs: true,
+            extra_classpath: Vec::new(),
+            reloadable: true,
+            allow_linking: false,
+            caching_allowed: true,
+            cache_max_size: 102400,
+            open_browser,
+            deploy_tomcat_apps: false,
+            preserve_sessions: false,
+            allow_multiple_instances: false,
+            clean_work_dir: false,
+            include_provided: false,
+            preserve_custom_conf: false,
+            deployments: vec![dep],
+            before_launch_tasks,
+        };
+        self.configs.push(cfg.clone());
+        self.persist_configs();
+        cfg
+    }
+
+    fn import_idea_configs_for_project(&mut self, project: &Project, root: &str) -> usize {
+        let imported = import_idea_smart_tomcat_configs(project);
+        let scan = self.scans.get(root).cloned().unwrap_or_default();
+        let mut added = 0usize;
+
+        for item in imported {
+            if self
+                .configs
+                .iter()
+                .any(|c| c.project_root == root && c.name == item.name)
+            {
+                continue;
+            }
+
+            let mut server_id = self
+                .servers
+                .iter()
+                .find(|s| {
+                    !item.server_hint.is_empty()
+                        && (s.tomcat_home == item.server_hint || s.name == item.server_hint)
+                })
+                .map(|s| s.id.clone())
+                .unwrap_or_default();
+
+            if server_id.is_empty()
+                && !item.server_hint.is_empty()
+                && (item.server_hint.starts_with('/') || item.server_hint.contains('\\'))
+                && let Ok(probe) = probe_server(&item.server_hint, Some(project))
+            {
+                server_id = self.upsert_server_from_probe(probe, None).id;
+            }
+            if server_id.is_empty() {
+                server_id = self.default_server().map(|s| s.id.clone()).unwrap_or_default();
+            }
+
+            let mut deployments = Vec::new();
+            for mut dep in item.deployments {
+                dep.id = self.next_id("dep");
+                if let Some(matched) = find_artifact_for_path(&scan, &dep.source_path) {
+                    dep.module_path = matched.module_path;
+                    dep.module_key = matched.module_key;
+                }
+                deployments.push(dep);
+            }
+            if deployments.is_empty()
+                && let Some(first) = scan.artifacts.first()
+            {
+                deployments.push(DeploymentSpec {
+                    id: self.next_id("dep"),
+                    active: true,
+                    kind: first.kind.clone(),
+                    name: first.name.clone(),
+                    source_path: first.source_path.clone(),
+                    context_path: normalize_context_path(&first.suggested_context_path),
+                    module_path: first.module_path.clone(),
+                    module_key: first.module_key.clone(),
+                    artifact_id: first.id.clone(),
+                    context_xml_path: String::new(),
+                });
+            }
+
+            let cfg = SmartTomcatProConfig {
+                id: self.next_id("cfg"),
+                name: item.name,
+                project_root: root.to_owned(),
+                server_id,
+                jre_home: item.jre_home,
+                catalina_base: item.catalina_base,
+                http_port: item.http_port.unwrap_or(8080),
+                admin_port: item.admin_port.unwrap_or(8005),
+                ajp_enabled: item.ajp_port.is_some(),
+                ajp_port: item.ajp_port.unwrap_or(8009),
+                ssl_enabled: item.ssl_port.is_some(),
+                ssl_port: item.ssl_port.unwrap_or(8443),
+                ssl_keystore_path: String::new(),
+                ssl_keystore_pass: String::new(),
+                ssl_keystore_alias: String::new(),
+                uri_encoding: "UTF-8".to_owned(),
+                vm_options: if item.vm_options.is_empty() {
+                    "-Dfile.encoding=UTF-8".to_owned()
+                } else {
+                    item.vm_options
+                },
+                env_vars: item.env_vars,
+                pass_parent_envs: item.pass_parent_envs,
+                extra_classpath: item.extra_classpath,
+                reloadable: true,
+                allow_linking: false,
+                caching_allowed: true,
+                cache_max_size: 102400,
+                open_browser: host::setting_bool("autoOpenBrowser").unwrap_or(false),
+                deploy_tomcat_apps: item.deploy_tomcat_apps,
+                preserve_sessions: item.preserve_sessions,
+                allow_multiple_instances: item.allow_multiple_instances,
+                clean_work_dir: false,
+                include_provided: false,
+                preserve_custom_conf: false,
+                deployments,
+                before_launch_tasks: vec![BeforeLaunchTask {
+                    id: self.next_id("task"),
+                    enabled: true,
+                    kind: BeforeLaunchTaskKind::AutoBuild,
+                    label: "Build".to_owned(),
+                    module_path: ".".to_owned(),
+                    goal_or_task: String::new(),
+                }],
+            };
+            self.configs.push(cfg);
+            added += 1;
+        }
+        if added > 0 {
+            self.persist_configs();
+        }
+        added
+    }
+
+    fn validate_catalina_base_not_home(&self, cfg: &SmartTomcatProConfig) -> Result<(), String> {
+        let custom_base = cfg.catalina_base.trim().trim_end_matches(['/', '\\']);
+        if custom_base.is_empty() {
+            return Ok(());
+        }
+        let server = self
+            .servers
+            .iter()
+            .find(|s| s.id == cfg.server_id)
+            .or_else(|| self.default_server());
+        if let Some(srv) = server {
+            let home = srv.tomcat_home.trim().trim_end_matches(['/', '\\']);
+            if !home.is_empty() && custom_base == home {
+                return Err(if is_zh() {
+                    "CATALINA_BASE 不能与 Tomcat 安装目录 (CATALINA_HOME) 相同，请使用独立目录或留空自动管理。".into()
+                } else {
+                    "CATALINA_BASE cannot be the same as CATALINA_HOME. Choose an isolated directory or leave it blank.".into()
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_target_config_id(
+        &mut self,
+        arg: Option<&str>,
+        ctx: &Invocation<'_>,
+        prompt_if_multiple: bool,
+    ) -> Result<String, Error> {
+        if let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+            let cleaned = raw
+                .strip_prefix("config:")
+                .or_else(|| raw.strip_prefix("deploy:").and_then(|r| r.split(':').next()))
+                .unwrap_or(raw);
+            if self.configs.iter().any(|c| c.id == cleaned) {
+                return Ok(cleaned.to_owned());
+            }
+        }
+        let root = self
+            .ensure_scanned(Some(ctx), false)
+            .unwrap_or_else(|| self.current_project_root());
+        let cfgs = self.configs_for_root(&root);
+        if cfgs.is_empty() {
+            return Err(Error::NotFound(if is_zh() {
+                "尚未创建 SmartTomcat Pro 运行配置，请先新建一个配置。".into()
+            } else {
+                "No SmartTomcat Pro run configurations found. Create one first.".into()
+            }));
+        }
+        if cfgs.len() == 1 || !prompt_if_multiple {
+            return Ok(cfgs[0].id.clone());
+        }
+        let items: Vec<PickItem> = cfgs
+            .iter()
+            .map(|c| {
+                PickItem::new(&c.id, &c.name)
+                    .description(&format!(":{}{}", c.http_port, c.primary_context_path()))
+            })
+            .collect();
+        let title = if is_zh() {
+            "选择 SmartTomcat Pro 配置"
+        } else {
+            "Select SmartTomcat Pro Configuration"
+        };
+        let picked = host::pick(title, &items)?.ok_or(Error::Cancelled)?;
+        Ok(picked)
+    }
+
+    fn launch_config(&mut self, config_id: &str, debug: bool, ctx: &Invocation<'_>) -> Result<String, Error> {
+        let project = self.resolve_project(Some(ctx));
+        let root = project
+            .as_ref()
+            .and_then(|p| p.root().ok())
+            .unwrap_or_else(|| self.current_project_root());
+        if let Some(p) = project.as_ref()
+            && !self.scans.contains_key(&root)
+        {
+            let auto_detect = host::setting_bool("autoDetectWebapps").unwrap_or(true);
+            self.scans.insert(root.clone(), scan_project_artifacts(p, auto_detect));
+        }
+
+        let cfg = self
+            .configs
+            .iter()
+            .find(|c| c.id == config_id)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("SmartTomcat Pro configuration {config_id} not found")))?;
+
+        validate_config(&cfg).map_err(Error::Invalid)?;
+        self.validate_catalina_base_not_home(&cfg).map_err(Error::Invalid)?;
+
+        if !cfg.allow_multiple_instances
+            && self.sessions.iter().any(|s| s.config_id == cfg.id)
+        {
+            if cfg.admin_port > 0 {
+                let wait_port = if cfg.ssl_enabled {
+                    cfg.ssl_port
+                } else {
+                    cfg.http_port
+                };
+                let _ = stop_server(cfg.admin_port, Some(wait_port), project.as_ref());
+            }
+            self.sessions.retain(|s| s.config_id != cfg.id);
+        }
+
+        let (plugin_dir, launcher_jar) = ensure_launcher_jar()?;
+        let apply_env_in_child = !debug && (!cfg.env_vars.is_empty() || !cfg.pass_parent_envs);
+        let (server, catalina_base, spec) =
+            self.prepare_spec_for_config(&cfg, project.as_ref(), &root, apply_env_in_child)?;
+        let spec_path = write_launch_spec(&plugin_dir, &spec)?;
+        let boot_args = build_java_boot_args(&launcher_jar, &server, &cfg, &catalina_base, &spec_path);
+
+        let op_id = if debug {
+            let native_cfg_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
+            match host::start_run(&native_cfg_id, &[], true) {
+                Ok(id) => id,
+                Err(Error::NotFound(_)) => host::start_run(RUNNER_CONFIG_ID, &boot_args, true)?,
+                Err(err) => return Err(err),
+            }
+        } else {
+            match host::start_run(RUNNER_CONFIG_ID, &boot_args, false) {
+                Ok(id) => id,
+                Err(Error::NotFound(_)) => {
+                    host::open_terminal(&cfg.name, "java", &boot_args)?;
+                    format!("term-{}", self.next_id("inst"))
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        let instance_index = (self
+            .sessions
+            .iter()
+            .filter(|s| s.config_id == cfg.id)
+            .map(|s| s.instance_index)
+            .max()
+            .unwrap_or(0))
+            + 1;
+        let urls = build_all_app_urls(&cfg);
+        let url = urls.first().cloned().unwrap_or_else(|| build_app_url(&cfg));
+        let eff_root = spec.project_root.clone();
+
+        if !cfg.allow_multiple_instances {
+            self.sessions.retain(|s| s.config_id != cfg.id);
+        }
+        self.sessions.push(RunningSession {
+            operation_id: op_id.clone(),
+            config_id: cfg.id.clone(),
+            config_name: cfg.name.clone(),
+            instance_index,
+            project_root: eff_root.clone(),
+            http_port: cfg.http_port,
+            admin_port: cfg.admin_port,
+            ssl_enabled: cfg.ssl_enabled,
+            ssl_port: cfg.ssl_port,
+            context_path: cfg.primary_context_path(),
+            urls,
+            debug,
+            url,
+        });
+
+        self.sync_ui_surfaces(Some(&eff_root));
+        Ok(op_id)
+    }
+
+    fn restart_config(&mut self, config_id: &str, ctx: &Invocation<'_>) -> Result<String, Error> {
+        let proj = self.resolve_project(Some(ctx));
+        let was_debug = self
+            .sessions
+            .iter()
+            .find(|s| s.config_id == config_id)
+            .is_some_and(|s| s.debug);
+        if let Some(cfg) = self.configs.iter().find(|c| c.id == config_id).cloned() {
+            let wait_port = if cfg.ssl_enabled {
+                cfg.ssl_port
+            } else {
+                cfg.http_port
+            };
+            if cfg.admin_port > 0 {
+                let _ = stop_server(cfg.admin_port, Some(wait_port), proj.as_ref());
+            }
+            self.sessions.retain(|s| s.config_id != config_id);
+        }
+        self.launch_config(config_id, was_debug, ctx)
+    }
+
+    fn cmd_add_server(&mut self, ctx: &Invocation<'_>) -> Result<Option<String>, Error> {
+        let proj = self.resolve_project(Some(ctx));
+        let title = if is_zh() {
+            "选择 Apache Tomcat 安装目录"
+        } else {
+            "Select Apache Tomcat Installation Directory"
+        };
+        let picked = host::pick_directory(title, None)?.ok_or(Error::Cancelled)?;
+        let probe = probe_server(&picked, proj.as_ref())?;
+        let srv = self.upsert_server_from_probe(probe, None);
+        let root = proj.as_ref().and_then(|p| p.root().ok());
+        self.sync_ui_surfaces(root.as_deref());
+        host::notify(
+            NotificationLevel::Info,
+            "SmartTomcat Pro",
+            &if is_zh() {
+                format!("已添加服务器：{} ({})", srv.name, srv.tomcat_home)
+            } else {
+                format!("Added server: {} ({})", srv.name, srv.tomcat_home)
+            },
+        );
+        Ok(Some(srv.id))
+    }
+
+    fn cmd_detect_servers(&mut self, ctx: &Invocation<'_>) -> Result<Option<String>, Error> {
+        let proj = self.resolve_project(Some(ctx));
+        let detected = detect_servers(proj.as_ref())?;
+        let mut added = 0usize;
+        for p in detected {
+            let existed = self.servers.iter().any(|s| s.tomcat_home == p.tomcat_home);
+            self.upsert_server_from_probe(p, None);
+            if !existed {
+                added += 1;
+            }
+        }
+        self.ensure_jdks_loaded(proj.as_ref(), true);
+        let root = proj.as_ref().and_then(|p| p.root().ok());
+        self.sync_ui_surfaces(root.as_deref());
+        host::notify(
+            NotificationLevel::Info,
+            "SmartTomcat Pro",
+            &if is_zh() {
+                format!("探测完成：共 {} 个服务器（新增 {} 个）。", self.servers.len(), added)
+            } else {
+                format!("Detected {} Tomcat server(s) ({} new).", self.servers.len(), added)
+            },
+        );
+        Ok(Some(self.servers.len().to_string()))
+    }
+
+    fn cmd_quick_here(
+        &mut self,
+        ctx: &Invocation<'_>,
+        arg: Option<&str>,
+        launch_mode: Option<bool>,
+    ) -> Result<Option<String>, Error> {
+        let root = self
+            .ensure_scanned(Some(ctx), true)
+            .unwrap_or_else(|| self.current_project_root());
+        let hint_path = arg
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| ctx.selected_paths().into_iter().next())
+            .or_else(|| ctx.editor().map(|e| e.path()));
+
+        let scan = self.scans.get(&root).cloned().unwrap_or_default();
+        let target_art = hint_path
+            .as_deref()
+            .and_then(|p| find_artifact_for_path(&scan, p));
+
+        let existing_id = if let Some(art) = &target_art {
+            self.configs
+                .iter()
+                .find(|c| {
+                    c.project_root == root
+                        && c.deployments.iter().any(|d| d.source_path == art.source_path)
+                })
+                .map(|c| c.id.clone())
+        } else {
+            self.configs
+                .iter()
+                .find(|c| c.project_root == root)
+                .map(|c| c.id.clone())
+        };
+
+        let cfg_id = match existing_id {
+            Some(id) => id,
+            None => self.create_default_config_for_root(&root, hint_path.as_deref()).id,
+        };
+
+        match launch_mode {
+            Some(debug) => {
+                let op = self.launch_config(&cfg_id, debug, ctx)?;
+                Ok(Some(op))
+            }
+            None => {
+                self.open_webview_tab("config", json!({ "configId": cfg_id }), Some(ctx));
+                Ok(Some(cfg_id))
+            }
+        }
+    }
+
+    fn handle_webview_rpc(&mut self, id: Value, method: &str, params: &Value, ctx: &Invocation<'_>) {
+        let res: Result<Value, String> = match method {
+            "getSnapshot" => {
+                let proj = self.resolve_project(Some(ctx));
+                let root = self
+                    .ensure_scanned(Some(ctx), false)
+                    .unwrap_or_else(|| self.current_project_root());
+                self.ensure_jdks_loaded(proj.as_ref(), false);
+                Ok(self.build_snapshot_json(&root))
+            }
+            "refreshAll" => {
+                let proj = self.resolve_project(Some(ctx));
+                let root = self
+                    .ensure_scanned(Some(ctx), true)
+                    .unwrap_or_else(|| self.current_project_root());
+                self.ensure_jdks_loaded(proj.as_ref(), true);
+                self.sync_ui_surfaces(Some(&root));
+                Ok(self.build_snapshot_json(&root))
+            }
+            "detectServers" => {
+                let proj = self.resolve_project(Some(ctx));
+                match detect_servers(proj.as_ref()) {
+                    Ok(list) => {
+                        for p in list {
+                            self.upsert_server_from_probe(p, None);
+                        }
+                        self.ensure_jdks_loaded(proj.as_ref(), true);
+                        let root = proj
+                            .as_ref()
+                            .and_then(|p| p.root().ok())
+                            .unwrap_or_else(|| self.current_project_root());
+                        self.sync_ui_surfaces(Some(&root));
+                        Ok(self.build_snapshot_json(&root))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "detectJdks" => {
+                let proj = self.resolve_project(Some(ctx));
+                match detect_jdks(proj.as_ref()) {
+                    Ok(list) => {
+                        self.jdks = list;
+                        let root = self.current_project_root();
+                        Ok(self.build_snapshot_json(&root))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "addServer" => {
+                let path = params.get("path").and_then(Value::as_str).unwrap_or("").trim();
+                let proj = self.resolve_project(Some(ctx));
+                let chosen = if path.is_empty() {
+                    host::pick_directory(
+                        if is_zh() {
+                            "选择 Apache Tomcat 安装目录"
+                        } else {
+                            "Select Apache Tomcat Installation Directory"
+                        },
+                        None,
+                    )
+                    .map_err(|e| e.to_string())
+                    .and_then(|opt| opt.ok_or_else(|| "Cancelled".to_owned()))
+                } else {
+                    Ok(path.to_owned())
+                };
+                match chosen.and_then(|dir| probe_server(&dir, proj.as_ref()).map_err(|e| e.to_string())) {
+                    Ok(probe) => {
+                        let srv = self.upsert_server_from_probe(probe, None);
+                        let root = proj
+                            .as_ref()
+                            .and_then(|p| p.root().ok())
+                            .unwrap_or_else(|| self.current_project_root());
+                        self.sync_ui_surfaces(Some(&root));
+                        Ok(json!({ "server": srv, "snapshot": self.build_snapshot_json(&root) }))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "updateServer" => {
+                let server_id = params.get("serverId").and_then(Value::as_str).unwrap_or("");
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                if let Some(srv) = self.servers.iter_mut().find(|s| s.id == server_id) {
+                    if !name.is_empty() {
+                        srv.name = name.to_owned();
+                    }
+                    self.persist_servers();
+                    let root = self.current_project_root();
+                    self.sync_ui_surfaces(Some(&root));
+                    Ok(self.build_snapshot_json(&root))
+                } else {
+                    Err("Server not found".into())
+                }
+            }
+            "reloadServerUsers" => {
+                let server_id = params.get("serverId").and_then(Value::as_str).unwrap_or("");
+                let proj = self.resolve_project(Some(ctx));
+                if let Some(home) = self
+                    .servers
+                    .iter()
+                    .find(|s| s.id == server_id)
+                    .map(|s| s.tomcat_home.clone())
+                {
+                    match read_tomcat_users(&home, proj.as_ref()) {
+                        Ok(users) => {
+                            if let Some(srv) = self.servers.iter_mut().find(|s| s.id == server_id) {
+                                srv.imported_users = users;
+                            }
+                            self.persist_servers();
+                            let root = self.current_project_root();
+                            self.sync_ui_surfaces(Some(&root));
+                            Ok(self.build_snapshot_json(&root))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err("Server not found".into())
+                }
+            }
+            "saveServerUsers" => {
+                let server_id = params.get("serverId").and_then(Value::as_str).unwrap_or("");
+                match serde_json::from_value::<Vec<TomcatUser>>(
+                    params.get("managedUsers").cloned().unwrap_or_else(|| json!([])),
+                ) {
+                    Ok(users) => {
+                        let mut seen = BTreeSet::new();
+                        let mut dup = None;
+                        for u in &users {
+                            let uname = u.username.trim();
+                            if uname.is_empty() {
+                                dup = Some("Username cannot be empty".to_owned());
+                                break;
+                            }
+                            if !seen.insert(uname.to_owned()) {
+                                dup = Some(format!("Duplicate managed username: {uname}"));
+                                break;
+                            }
+                        }
+                        if let Some(err) = dup {
+                            Err(err)
+                        } else if let Some(srv) = self.servers.iter_mut().find(|s| s.id == server_id) {
+                            srv.managed_users = users
+                                .into_iter()
+                                .map(|mut u| {
+                                    u.username = u.username.trim().to_owned();
+                                    u.roles = u.roles.trim().to_owned();
+                                    u
+                                })
+                                .collect();
+                            self.persist_servers();
+                            let root = self.current_project_root();
+                            self.sync_ui_surfaces(Some(&root));
+                            Ok(self.build_snapshot_json(&root))
+                        } else {
+                            Err("Server not found".into())
+                        }
+                    }
+                    Err(e) => Err(format!("Invalid users payload: {e}")),
+                }
+            }
+            "setDefaultServer" => {
+                let server_id = params.get("serverId").and_then(Value::as_str).unwrap_or("");
+                if self.servers.iter().any(|s| s.id == server_id) {
+                    for s in &mut self.servers {
+                        s.is_default = s.id == server_id;
+                    }
+                    self.persist_servers();
+                    let root = self.current_project_root();
+                    self.sync_ui_surfaces(Some(&root));
+                    Ok(self.build_snapshot_json(&root))
+                } else {
+                    Err("Server not found".into())
+                }
+            }
+            "deleteServer" => {
+                let server_id = params.get("serverId").and_then(Value::as_str).unwrap_or("");
+                self.servers.retain(|s| s.id != server_id);
+                if !self.servers.is_empty() && !self.servers.iter().any(|s| s.is_default) {
+                    self.servers[0].is_default = true;
+                }
+                self.persist_servers();
+                let root = self.current_project_root();
+                self.sync_ui_surfaces(Some(&root));
+                Ok(self.build_snapshot_json(&root))
+            }
+            "listTomcatVersions" => {
+                let proj = self.resolve_project(Some(ctx));
+                list_tomcat_versions(proj.as_ref())
+                    .map(|versions| json!({ "versions": versions }))
+                    .map_err(|e| e.to_string())
+            }
+            "downloadTomcat" => {
+                let version = params.get("version").and_then(Value::as_str).unwrap_or("").trim();
+                let install_dir = params.get("installDir").and_then(Value::as_str);
+                let proj = self.resolve_project(Some(ctx));
+                match download_tomcat(version, install_dir, proj.as_ref()) {
+                    Ok(dl) => {
+                        let srv = self.upsert_server_from_probe(dl.server.clone(), Some(true));
+                        let root = self.current_project_root();
+                        self.sync_ui_surfaces(Some(&root));
+                        Ok(json!({
+                            "download": dl,
+                            "server": srv,
+                            "snapshot": self.build_snapshot_json(&root),
+                        }))
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "httpsStatus" => {
+                let keystore = params.get("keystorePath").and_then(Value::as_str).unwrap_or("");
+                let proj = self.resolve_project(Some(ctx));
+                https_status(keystore, proj.as_ref())
+                    .map(|status| json!({ "status": status }))
+                    .map_err(|e| e.to_string())
+            }
+            "httpsSetup" => {
+                let mode = params.get("mode").and_then(Value::as_str).unwrap_or("local-ca");
+                let keystore = params.get("keystorePath").and_then(Value::as_str).unwrap_or("");
+                let password = params.get("password").and_then(Value::as_str).unwrap_or("changeit");
+                let proj = self.resolve_project(Some(ctx));
+                https_setup(mode, keystore, password, proj.as_ref())
+                    .map(|setup| json!({ "setup": setup }))
+                    .map_err(|e| e.to_string())
+            }
+            "dismissConfigureTip" => {
+                self.configure_tip_dismissed = true;
+                let _ = host::storage::set(STORAGE_CONFIGURE_TIP_DISMISSED_KEY, "true");
+                Ok(json!({ "dismissed": true }))
+            }
+            "createConfig" => {
+                let root = self
+                    .ensure_scanned(Some(ctx), false)
+                    .unwrap_or_else(|| self.current_project_root());
+                let hint = params.get("sourcePath").and_then(Value::as_str);
+                let cfg = self.create_default_config_for_root(&root, hint);
+                self.sync_ui_surfaces(Some(&root));
+                Ok(json!({ "config": cfg, "snapshot": self.build_snapshot_json(&root) }))
+            }
+            "importIdeaConfigs" => {
+                let proj = self.resolve_project(Some(ctx));
+                let root = self
+                    .ensure_scanned(Some(ctx), true)
+                    .unwrap_or_else(|| self.current_project_root());
+                let imported = proj
+                    .as_ref()
+                    .map(|p| self.import_idea_configs_for_project(p, &root))
+                    .unwrap_or(0);
+                self.sync_ui_surfaces(Some(&root));
+                Ok(json!({ "imported": imported, "snapshot": self.build_snapshot_json(&root) }))
+            }
+            "saveConfig" => {
+                match serde_json::from_value::<SmartTomcatProConfig>(
+                    params.get("config").cloned().unwrap_or(Value::Null),
+                ) {
+                    Ok(mut incoming) => {
+                        if let Err(msg) = validate_config(&incoming).and_then(|()| self.validate_catalina_base_not_home(&incoming)) {
+                            Err(msg)
+                        } else {
+                            if incoming.cache_max_size == 0 {
+                                incoming.cache_max_size = 102400;
+                            }
+                            for dep in &mut incoming.deployments {
+                                dep.context_path = normalize_context_path(&dep.context_path);
+                                if dep.id.trim().is_empty() {
+                                    dep.id = self.next_id("dep");
+                                }
+                            }
+                            for t in &mut incoming.before_launch_tasks {
+                                if t.id.trim().is_empty() {
+                                    t.id = self.next_id("task");
+                                }
+                            }
+                            if incoming.project_root.is_empty() {
+                                incoming.project_root = self.current_project_root();
+                            }
+                            if let Some(pos) = self.configs.iter().position(|c| c.id == incoming.id) {
+                                self.configs[pos] = incoming.clone();
+                            } else {
+                                if incoming.id.trim().is_empty() {
+                                    incoming.id = self.next_id("cfg");
+                                }
+                                self.configs.push(incoming.clone());
+                            }
+                            self.persist_configs();
+                            let root = incoming.project_root.clone();
+                            self.sync_ui_surfaces(Some(&root));
+                            Ok(json!({ "config": incoming, "snapshot": self.build_snapshot_json(&root) }))
+                        }
+                    }
+                    Err(e) => Err(format!("Invalid config payload: {e}")),
+                }
+            }
+            "deleteConfig" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                self.configs.retain(|c| c.id != cfg_id);
+                self.previews.remove(cfg_id);
+                self.persist_configs();
+                let root = self.current_project_root();
+                self.sync_ui_surfaces(Some(&root));
+                Ok(self.build_snapshot_json(&root))
+            }
+            "duplicateConfig" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                if let Some(orig) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
+                    let mut copy = orig.clone();
+                    copy.id = self.next_id("cfg");
+                    let base_name = format!("{} (Copy)", orig.name.trim());
+                    let mut candidate = base_name.clone();
+                    let mut idx = 2usize;
+                    while self
+                        .configs
+                        .iter()
+                        .any(|c| c.project_root == orig.project_root && c.name == candidate)
+                    {
+                        candidate = format!("{base_name} {idx}");
+                        idx += 1;
+                    }
+                    copy.name = candidate;
+                    while self
+                        .configs
+                        .iter()
+                        .any(|c| c.project_root == orig.project_root && c.http_port == copy.http_port)
+                        && copy.http_port < 65535
+                    {
+                        copy.http_port += 1;
+                    }
+                    if copy.admin_port > 0 {
+                        while self
+                            .configs
+                            .iter()
+                            .any(|c| c.project_root == orig.project_root && c.admin_port == copy.admin_port)
+                            && copy.admin_port < 65535
+                        {
+                            copy.admin_port += 1;
+                        }
+                    }
+                    self.configs.push(copy.clone());
+                    self.persist_configs();
+                    let root = copy.project_root.clone();
+                    self.sync_ui_surfaces(Some(&root));
+                    Ok(json!({ "config": copy, "snapshot": self.build_snapshot_json(&root) }))
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
+            "toggleConsoleHighlight" => {
+                let next = !self.is_console_highlighting_enabled();
+                self.console_highlight_override = Some(next);
+                self.persist_console_override();
+                self.sync_console_rules();
+                Ok(json!({ "enabled": next }))
+            }
+            "browseDirectory" => {
+                let initial = params
+                    .get("initial")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let title = params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Select Directory");
+                match host::pick_directory(title, initial) {
+                    Ok(Some(path)) => {
+                        let root = self.current_project_root();
+                        let rel = if params.get("relative").and_then(Value::as_bool) == Some(true)
+                            && !root.is_empty()
+                        {
+                            relative_path(&root, &path)
+                        } else {
+                            path
+                        };
+                        Ok(json!({ "path": rel }))
+                    }
+                    Ok(None) => Ok(json!({ "path": Value::Null })),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "listFilesInDir" => {
+                let dir = params.get("dir").and_then(Value::as_str).unwrap_or("").trim();
+                let ext = params.get("ext").and_then(Value::as_str);
+                let proj = self.resolve_project(Some(ctx));
+                let target_dir = if dir.is_empty() {
+                    self.current_project_root()
+                } else {
+                    dir.to_owned()
+                };
+                list_files_in_dir(&target_dir, ext, proj.as_ref())
+                    .map(|res| json!(res))
+                    .map_err(|e| e.to_string())
+            }
+            "runConfig" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                let debug = params.get("debug").and_then(Value::as_bool).unwrap_or(false);
+                self.launch_config(cfg_id, debug, ctx)
+                    .map(|op| {
+                        json!({
+                            "operationId": op,
+                            "snapshot": self.build_snapshot_json(&self.current_project_root())
+                        })
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            "stopConfig" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                let proj = self.resolve_project(Some(ctx));
+                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
+                    let wait_port = if cfg.ssl_enabled {
+                        cfg.ssl_port
+                    } else {
+                        cfg.http_port
+                    };
+                    if cfg.admin_port == 0 {
+                        self.sessions.retain(|s| s.config_id != cfg_id);
+                        let root = self.current_project_root();
+                        self.sync_ui_surfaces(Some(&root));
+                        Ok(self.build_snapshot_json(&root))
+                    } else {
+                        match stop_server(cfg.admin_port, Some(wait_port), proj.as_ref()) {
+                            Ok(()) => {
+                                self.sessions.retain(|s| s.config_id != cfg_id);
+                                let root = self.current_project_root();
+                                self.sync_ui_surfaces(Some(&root));
+                                Ok(self.build_snapshot_json(&root))
+                            }
+                            Err(e) => Err(e.to_string()),
+                        }
+                    }
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
+            "restartConfig" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                self.restart_config(cfg_id, ctx)
+                    .map(|op| {
+                        json!({
+                            "operationId": op,
+                            "snapshot": self.build_snapshot_json(&self.current_project_root())
+                        })
+                    })
+                    .map_err(|e| e.to_string())
+            }
+            "buildBeforeLaunch" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                let proj = self.resolve_project(Some(ctx));
+                let root = proj
+                    .as_ref()
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_else(|| self.current_project_root());
+                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
+                    match self
+                        .prepare_spec_for_config(&cfg, proj.as_ref(), &root, false)
+                        .and_then(|(_, _, spec)| build_before_launch(&spec, proj.as_ref()))
+                    {
+                        Ok(res) => Ok(json!({ "build": res })),
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
+            "openBrowser" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                let explicit_ctx = params.get("contextPath").and_then(Value::as_str);
+                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id) {
+                    let url = match explicit_ctx {
+                        Some(cp) => build_deployment_url(cfg, cp),
+                        None => build_app_url(cfg),
+                    };
+                    host::open_url(&url)
+                        .map(|_| json!({ "url": url }))
+                        .map_err(|e| e.to_string())
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
+            "previewConfig" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                let proj = self.resolve_project(Some(ctx));
+                let root = proj
+                    .as_ref()
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_else(|| self.current_project_root());
+                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
+                    match self
+                        .prepare_spec_for_config(&cfg, proj.as_ref(), &root, false)
+                        .and_then(|(_, _, spec)| preview_config(&spec, proj.as_ref()))
+                    {
+                        Ok(prev) => {
+                            self.previews.insert(cfg_id.to_owned(), prev.clone());
+                            host::refresh_view("smart-tomcat-pro-services");
+                            Ok(json!({
+                                "preview": prev,
+                                "portsSummary": summarize_server_xml_ports(&cfg),
+                            }))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
+            "openConfigFile" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                let target = params
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("server.xml");
+                let context_file = params.get("contextFileName").and_then(Value::as_str);
+                let proj = self.resolve_project(Some(ctx));
+                let root = proj
+                    .as_ref()
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_else(|| self.current_project_root());
+                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
+                    match self
+                        .prepare_spec_for_config(&cfg, proj.as_ref(), &root, false)
+                        .and_then(|(_, _, spec)| materialize_config(&spec, proj.as_ref()))
+                    {
+                        Ok(mat) => {
+                            let file_path = match target {
+                                "context.xml" => {
+                                    if let Some(cf) = context_file.filter(|s| !s.trim().is_empty()) {
+                                        crate::launcher::join_host_path(
+                                            &crate::launcher::join_host_path(
+                                                &mat.catalina_base,
+                                                "conf/Catalina/localhost",
+                                            ),
+                                            cf,
+                                        )
+                                    } else {
+                                        mat.context_xml_path
+                                    }
+                                }
+                                "tomcat-users.xml" => mat.tomcat_users_xml_path,
+                                _ => mat.server_xml_path,
+                            };
+                            host::open_location(&file_path, 0, 0)
+                                .map(|_| json!({ "path": file_path }))
+                                .map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
+            "cleanCache" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                let proj = self.resolve_project(Some(ctx));
+                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
+                    let plugin_dir = host::fs::plugin_dir().map_err(|e| e.to_string());
+                    match plugin_dir.and_then(|dir| {
+                        let base = effective_catalina_base(&dir, &cfg, &cfg.project_root);
+                        clean_cache(&base, proj.as_ref()).map_err(|e| e.to_string())
+                    }) {
+                        Ok(()) => {
+                            self.logs_cache.remove(cfg_id);
+                            host::refresh_view("smart-tomcat-pro-services");
+                            Ok(json!({ "cleaned": true }))
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
+            "readLogs" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                let file = params.get("file").and_then(Value::as_str);
+                let tail = params.get("tail").and_then(Value::as_u64).unwrap_or(300) as u32;
+                let clear = params.get("clear").and_then(Value::as_bool).unwrap_or(false);
+                let proj = self.resolve_project(Some(ctx));
+                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
+                    match host::fs::plugin_dir()
+                        .map(|dir| effective_catalina_base(&dir, &cfg, &cfg.project_root))
+                        .and_then(|base| read_logs(&base, file, tail, clear, proj.as_ref()))
+                    {
+                        Ok(logs) => {
+                            self.logs_cache.insert(cfg_id.to_owned(), logs.content.clone());
+                            host::refresh_view("smart-tomcat-pro-services");
+                            Ok(json!({ "logs": logs }))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    }
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
+            "openLogFile" => {
+                let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+                if path.trim().is_empty() {
+                    Err("No log file selected".into())
+                } else {
+                    host::open_location(path, 0, 0)
+                        .map(|_| json!({ "path": path }))
+                        .map_err(|e| e.to_string())
+                }
+            }
+            "copyText" => {
+                let text = params.get("text").and_then(Value::as_str).unwrap_or("");
+                host::copy_to_clipboard(text)
+                    .map(|_| json!({ "copied": true }))
+                    .map_err(|e| e.to_string())
+            }
+            _ => Err(format!("Unknown RPC method: {method}")),
+        };
+
+        let msg = match res {
+            Ok(data) => json!({ "op": "rpc-result", "id": id, "ok": true, "data": data }),
+            Err(err) => json!({ "op": "rpc-result", "id": id, "ok": false, "error": err }),
+        };
+        let _ = host::post_view_message("smart-tomcat-pro", &msg.to_string());
+    }
+}
+
+impl Plugin for SmartTomcatProPlugin {
+    fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        if ctx.has("storage") {
+            self.ensure_storage_loaded();
+        } else {
+            self.storage_loaded = true;
+        }
+        if ctx.has("events") {
+            let _ = host::subscribe(EventKind::RunExited);
+            let _ = host::subscribe(EventKind::SettingsChanged);
+            let _ = host::subscribe(EventKind::FilesChanged);
+        }
+        self.sync_console_rules();
+        let root = if ctx.has("project.read") {
+            self.resolve_project(None)
+                .and_then(|p| p.root().ok())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.sync_ui_surfaces(Some(&root));
+        Ok(())
+    }
+
+    fn deactivate(&mut self) {
+        let _ = host::set_console_rules(&[]);
+    }
+
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        self.ensure_storage_loaded();
+        match id {
+            "open" => {
+                self.open_webview_tab("config", json!({}), Some(ctx));
+                Ok(None)
+            }
+            "open-servers" => {
+                self.open_webview_tab("servers", json!({}), Some(ctx));
+                Ok(None)
+            }
+            "download-tomcat" => {
+                self.open_webview_tab("servers", json!({ "openDownloadModal": true }), Some(ctx));
+                Ok(None)
+            }
+            "https-setup" => {
+                self.open_webview_tab("config", json!({ "openHttpsWizard": true }), Some(ctx));
+                Ok(None)
+            }
+            "add-server" => self.cmd_add_server(ctx),
+            "detect-servers" => self.cmd_detect_servers(ctx),
+            "new-config" => {
+                let root = self
+                    .ensure_scanned(Some(ctx), true)
+                    .unwrap_or_else(|| self.current_project_root());
+                let cfg = self.create_default_config_for_root(&root, None);
+                self.sync_ui_surfaces(Some(&root));
+                self.open_webview_tab("config", json!({ "configId": cfg.id }), Some(ctx));
+                Ok(Some(cfg.id))
+            }
+            "import-idea-configs" => {
+                let proj = self
+                    .resolve_project(Some(ctx))
+                    .ok_or_else(|| Error::NotFound("No open project".into()))?;
+                let root = self
+                    .ensure_scanned(Some(ctx), true)
+                    .unwrap_or_else(|| self.current_project_root());
+                let added = self.import_idea_configs_for_project(&proj, &root);
+                self.sync_ui_surfaces(Some(&root));
+                host::notify(
+                    NotificationLevel::Info,
+                    "SmartTomcat Pro",
+                    &if is_zh() {
+                        format!("已从 IntelliJ IDEA 配置中导入 {added} 个运行配置。")
+                    } else {
+                        format!("Imported {added} SmartTomcat configuration(s) from IDEA files.")
+                    },
+                );
+                Ok(Some(added.to_string()))
+            }
+            "build-before-launch" => {
+                let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
+                let proj = self.resolve_project(Some(ctx));
+                let root = proj
+                    .as_ref()
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_else(|| self.current_project_root());
+                let cfg = self
+                    .configs
+                    .iter()
+                    .find(|c| c.id == cfg_id)
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
+                let (_, _, spec) = self.prepare_spec_for_config(&cfg, proj.as_ref(), &root, false)?;
+                let res = build_before_launch(&spec, proj.as_ref())?;
+                host::notify(
+                    NotificationLevel::Info,
+                    "SmartTomcat Pro",
+                    &if is_zh() {
+                        format!("启动前构建完成：{}", cfg.name)
+                    } else {
+                        format!("Before-launch build succeeded: {}", cfg.name)
+                    },
+                );
+                Ok(Some(res.command))
+            }
+            "run-config" => {
+                let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
+                let op = self.launch_config(&cfg_id, false, ctx)?;
+                Ok(Some(op))
+            }
+            "debug-config" => {
+                let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
+                let op = self.launch_config(&cfg_id, true, ctx)?;
+                Ok(Some(op))
+            }
+            "stop-config" => {
+                let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
+                let proj = self.resolve_project(Some(ctx));
+                let cfg = self
+                    .configs
+                    .iter()
+                    .find(|c| c.id == cfg_id)
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
+                let wait_port = if cfg.ssl_enabled {
+                    cfg.ssl_port
+                } else {
+                    cfg.http_port
+                };
+                if cfg.admin_port > 0 {
+                    stop_server(cfg.admin_port, Some(wait_port), proj.as_ref())?;
+                }
+                self.sessions.retain(|s| s.config_id != cfg_id);
+                let root = self.current_project_root();
+                self.sync_ui_surfaces(Some(&root));
+                Ok(None)
+            }
+            "restart-config" => {
+                let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
+                let op = self.restart_config(&cfg_id, ctx)?;
+                Ok(Some(op))
+            }
+            "open-browser" => {
+                let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
+                let cfg = self
+                    .configs
+                    .iter()
+                    .find(|c| c.id == cfg_id)
+                    .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
+                let url = build_app_url(cfg);
+                host::open_url(&url)?;
+                Ok(Some(url))
+            }
+            "clean-cache" => {
+                let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
+                let proj = self.resolve_project(Some(ctx));
+                let cfg = self
+                    .configs
+                    .iter()
+                    .find(|c| c.id == cfg_id)
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
+                let plugin_dir = host::fs::plugin_dir()?;
+                let base = effective_catalina_base(&plugin_dir, &cfg, &cfg.project_root);
+                clean_cache(&base, proj.as_ref())?;
+                self.logs_cache.remove(&cfg_id);
+                host::notify(
+                    NotificationLevel::Info,
+                    "SmartTomcat Pro",
+                    &if is_zh() {
+                        format!("已清理缓存：{}", cfg.name)
+                    } else {
+                        format!("Cleaned work/temp/logs cache for {}", cfg.name)
+                    },
+                );
+                Ok(None)
+            }
+            "refresh" => {
+                let root = self
+                    .ensure_scanned(Some(ctx), true)
+                    .unwrap_or_else(|| self.current_project_root());
+                self.sync_ui_surfaces(Some(&root));
+                Ok(None)
+            }
+            "toggle-console-highlight" => {
+                let next = !self.is_console_highlighting_enabled();
+                self.console_highlight_override = Some(next);
+                self.persist_console_override();
+                self.sync_console_rules();
+                Ok(Some(next.to_string()))
+            }
+            "quick-run-here" => self.cmd_quick_here(ctx, arg, Some(false)),
+            "quick-debug-here" => self.cmd_quick_here(ctx, arg, Some(true)),
+            "create-config-here" => self.cmd_quick_here(ctx, arg, None),
+            _ => Err(Error::NotFound(format!("Unknown command: {id}"))),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        self.ensure_storage_loaded();
+        let mut settings_dirty = false;
+        let mut files_dirty = false;
+        let mut sessions_dirty = false;
+
+        for event in events {
+            if let Some(exited) = event.run_exited() {
+                let before = self.sessions.len();
+                self.sessions.retain(|s| s.operation_id != exited.id);
+                if self.sessions.len() != before {
+                    sessions_dirty = true;
+                }
+                continue;
+            }
+            match event {
+                Event::Other { kind, .. } if kind == "settings-changed" => {
+                    settings_dirty = true;
+                }
+                Event::FilesChanged(_) => {
+                    files_dirty = true;
+                }
+                _ => {}
+            }
+        }
+
+        if settings_dirty {
+            self.sync_console_rules();
+        }
+        if files_dirty {
+            let _ = self.ensure_scanned(Some(ctx), true);
+        }
+        if settings_dirty || files_dirty || sessions_dirty {
+            let root = self
+                .resolve_project(Some(ctx))
+                .and_then(|p| p.root().ok())
+                .unwrap_or_else(|| self.current_project_root());
+            self.sync_ui_surfaces(Some(&root));
+        }
+    }
+}
+
+impl LaunchConfigurations for SmartTomcatProPlugin {
+    fn launch_configurations(&mut self, project_root: &str) -> Vec<PluginLaunchConfiguration> {
+        self.ensure_storage_loaded();
+        let mut out = vec![PluginLaunchConfiguration {
+            config: PluginRunConfiguration {
+                id: RUNNER_CONFIG_ID.to_owned(),
+                name: "SmartTomcat Pro Runner".to_owned(),
+                program: "java".to_owned(),
+                args: Vec::new(),
+                cwd: None,
+                test: false,
+                framework: None,
+            },
+            env: Vec::new(),
+            debugger: Some(Debugger::Launch {
+                language: "java".to_owned(),
+            }),
+        }];
+
+        let Ok((plugin_dir, launcher_jar)) = ensure_launcher_jar() else {
+            return out;
+        };
+
+        let scan = self.scans.get(project_root).cloned().unwrap_or_default();
+        for cfg in self.configs_for_root(project_root) {
+            let Some(server) = self
+                .servers
+                .iter()
+                .find(|s| s.id == cfg.server_id)
+                .or_else(|| self.default_server())
+            else {
+                continue;
+            };
+            let eff_root = if cfg.project_root.is_empty() {
+                project_root.to_owned()
+            } else {
+                cfg.project_root.clone()
+            };
+            let catalina_base = effective_catalina_base(&plugin_dir, &cfg, &eff_root);
+            let spec = self.build_launch_spec(
+                &cfg,
+                Some(server),
+                &catalina_base,
+                &scan,
+                None,
+                false,
+            );
+            let Ok(spec_path) = write_launch_spec(&plugin_dir, &spec) else {
+                continue;
+            };
+            let args = build_java_boot_args(&launcher_jar, server, &cfg, &catalina_base, &spec_path);
+            let (safe_env, _) = filter_safe_launch_env(&cfg.env_vars);
+            let safe_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
+            let display_name = cfg
+                .name
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(120)
+                .collect::<String>();
+            if out.iter().any(|c| c.config.id == safe_id) {
+                continue;
+            }
+            out.push(PluginLaunchConfiguration {
+                config: PluginRunConfiguration {
+                    id: safe_id,
+                    name: if display_name.is_empty() {
+                        "SmartTomcat Pro".to_owned()
+                    } else {
+                        display_name
+                    },
+                    program: "java".to_owned(),
+                    args,
+                    cwd: None,
+                    test: false,
+                    framework: None,
+                },
+                env: safe_env,
+                debugger: Some(Debugger::Launch {
+                    language: "java".to_owned(),
+                }),
+            });
+        }
+        out
+    }
+}
+
+impl Views for SmartTomcatProPlugin {
+    fn render(
+        &mut self,
+        view: &str,
+        _viewport: Option<Viewport>,
+        ctx: &Invocation,
+    ) -> Result<View, Error> {
+        self.ensure_storage_loaded();
+        match view {
+            "smart-tomcat-pro" => Ok(View::message("SmartTomcat Pro")),
+            "smart-tomcat-pro-services" => {
+                let root = self
+                    .ensure_scanned(Some(ctx), false)
+                    .unwrap_or_else(|| self.current_project_root());
+                let cfgs = self.configs_for_root(&root);
+                let detected = self
+                    .scans
+                    .get(&root)
+                    .map(|s| s.artifacts.as_slice())
+                    .unwrap_or(&[]);
+                Ok(render_services_view(
+                    &cfgs,
+                    &self.servers,
+                    &self.sessions,
+                    detected,
+                    is_zh(),
+                ))
+            }
+            _ => Err(Error::NotFound(format!("Unknown view: {view}"))),
+        }
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        self.ensure_storage_loaded();
+        match view {
+            "smart-tomcat-pro-services" => match event {
+                ViewEvent::Button(ref id) if id == "refresh" => {
+                    let root = self
+                        .ensure_scanned(Some(ctx), true)
+                        .unwrap_or_else(|| self.current_project_root());
+                    self.sync_ui_surfaces(Some(&root));
+                    Ok(())
+                }
+                ViewEvent::Button(ref id) if id == "open-panel" => {
+                    self.open_webview_tab("config", json!({}), Some(ctx));
+                    Ok(())
+                }
+                ViewEvent::Button(ref id) if id == "new-config" => {
+                    let root = self
+                        .ensure_scanned(Some(ctx), true)
+                        .unwrap_or_else(|| self.current_project_root());
+                    let cfg = self.create_default_config_for_root(&root, None);
+                    self.sync_ui_surfaces(Some(&root));
+                    self.open_webview_tab("config", json!({ "configId": cfg.id }), Some(ctx));
+                    Ok(())
+                }
+                ViewEvent::Activate(key) => {
+                    if let Some(cfg_id) = key.strip_prefix("config:") {
+                        self.open_webview_tab("config", json!({ "configId": cfg_id }), Some(ctx));
+                    } else if let Some(rest) = key.strip_prefix("deploy:") {
+                        if let Some((cfg_id, _)) = rest.split_once(':') {
+                            self.open_webview_tab("config", json!({ "configId": cfg_id }), Some(ctx));
+                        }
+                    } else if let Some(srv_id) = key.strip_prefix("server:") {
+                        self.open_webview_tab("servers", json!({ "serverId": srv_id }), Some(ctx));
+                    } else if let Some(art_id) = key.strip_prefix("webapp:") {
+                        let root = self
+                            .ensure_scanned(Some(ctx), false)
+                            .unwrap_or_else(|| self.current_project_root());
+                        let source = self
+                            .scans
+                            .get(&root)
+                            .and_then(|s| s.artifacts.iter().find(|a| a.id == art_id))
+                            .map(|a| a.source_path.clone());
+                        let cfg = self.create_default_config_for_root(&root, source.as_deref());
+                        self.sync_ui_surfaces(Some(&root));
+                        self.open_webview_tab("config", json!({ "configId": cfg.id }), Some(ctx));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            },
+            "smart-tomcat-pro" => {
+                if let ViewEvent::Message(raw) = event
+                    && let Ok(msg) = serde_json::from_str::<Value>(&raw)
+                {
+                    match msg.get("op").and_then(Value::as_str) {
+                        Some("ready") => {
+                            let proj = self.resolve_project(Some(ctx));
+                            let root = self
+                                .ensure_scanned(Some(ctx), false)
+                                .unwrap_or_else(|| self.current_project_root());
+                            self.ensure_jdks_loaded(proj.as_ref(), false);
+                            let pending = self.pending_panel_action.take();
+                            let snapshot = self.build_snapshot_json(&root);
+                            let init = json!({
+                                "op": "init",
+                                "locale": effective_locale(),
+                                "pending": pending,
+                                "snapshot": snapshot,
+                            });
+                            let _ = host::post_view_message("smart-tomcat-pro", &init.to_string());
+                        }
+                        Some("rpc") => {
+                            let id = msg.get("id").cloned().unwrap_or(json!(0));
+                            let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+                            let params = msg.get("params").cloned().unwrap_or(json!({}));
+                            self.handle_webview_rpc(id, method, &params, ctx);
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Details for SmartTomcatProPlugin {
+    fn detail(&mut self, view: &str, key: &str, ctx: &Invocation) -> Result<Vec<Tab>, Error> {
+        self.ensure_storage_loaded();
+        if view != "smart-tomcat-pro-services" {
+            return Ok(Vec::new());
+        }
+        let root = self
+            .ensure_scanned(Some(ctx), false)
+            .unwrap_or_else(|| self.current_project_root());
+        let cfgs = self.configs_for_root(&root);
+        let detected = self
+            .scans
+            .get(&root)
+            .map(|s| s.artifacts.as_slice())
+            .unwrap_or(&[]);
+        let plugin_dir = host::fs::plugin_dir().unwrap_or_default();
+        Ok(render_service_details(
+            key,
+            &cfgs,
+            &self.servers,
+            &self.sessions,
+            detected,
+            &self.previews,
+            &self.logs_cache,
+            &plugin_dir,
+            is_zh(),
+        ))
+    }
+}
+
+impl LanguageFeatures for SmartTomcatProPlugin {
+    fn gutter_actions(&mut self, doc: &LangDoc) -> Vec<GutterAction> {
+        compute_gutter_actions(doc, is_zh())
+    }
+}
+
+register_plugin!(
+    SmartTomcatProPlugin,
+    launch_configurations,
+    views,
+    details,
+    language_features
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::ProcessOutput;
+    use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn mock_host_pro_multi_deployment_managed_users_and_multiple_instances() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+            "build.read",
+        ]);
+        mock.set_project_root(Some("/tmp/pro-shop"));
+        mock.add_file(
+            "/tmp/pro-shop/pom.xml",
+            "<project><groupId>com.example</groupId><artifactId>pro-shop</artifactId><packaging>war</packaging></project>",
+        );
+        mock.add_file(
+            "/tmp/pro-shop/src/main/webapp/WEB-INF/web.xml",
+            "<web-app version=\"6.0\"></web-app>",
+        );
+
+        let detected_json = r#"[{
+            "name": "Tomcat 10.1.52",
+            "tomcatHome": "/opt/tomcat10",
+            "serverInfo": "Apache Tomcat/10.1.52",
+            "version": "10.1.52",
+            "majorVersion": 10,
+            "isTomee": false,
+            "managedInstall": false,
+            "defaultHttpPort": 8080,
+            "defaultAdminPort": 8005,
+            "importedUsers": [{"username": "admin", "password": "secret", "roles": "manager-gui"}]
+        }]"#;
+        mock.on_process("java", move |args, _| {
+            let stdout = if args.iter().any(|a| a == "detect-jdks") {
+                "[]".to_owned()
+            } else {
+                detected_json.to_owned()
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = SmartTomcatProPlugin::default();
+        let ctx = mock.context("ruyimg.smart-tomcat-pro");
+        plugin.activate(&ctx).unwrap();
+        plugin.cmd_detect_servers(&mock.invocation()).unwrap();
+        assert_eq!(plugin.servers.len(), 1);
+        assert_eq!(plugin.servers[0].imported_users.len(), 1);
+
+        // Save managed Tomcat users
+        let srv_id = plugin.servers[0].id.clone();
+        plugin
+            .handle(
+                "smart-tomcat-pro",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 1,
+                        "method": "saveServerUsers",
+                        "params": {
+                            "serverId": srv_id,
+                            "managedUsers": [{"username": "tomcat", "password": "pw", "roles": "manager-gui,manager-jmx"}]
+                        }
+                    })
+                    .to_string(),
+                ),
+                &mock.invocation(),
+            )
+            .unwrap();
+        assert_eq!(plugin.servers[0].managed_users.len(), 1);
+
+        let root = plugin.ensure_scanned(Some(&mock.invocation()), true).unwrap();
+        let mut cfg = plugin.create_default_config_for_root(&root, None);
+        cfg.allow_multiple_instances = true;
+        cfg.deployments.push(DeploymentSpec {
+            id: "dep-2".into(),
+            active: true,
+            kind: DeploymentKind::War,
+            name: "admin.war".into(),
+            source_path: "admin/target/admin.war".into(),
+            context_path: "/admin".into(),
+            module_path: "admin".into(),
+            module_key: String::new(),
+            artifact_id: String::new(),
+            context_xml_path: String::new(),
+        });
+        plugin.configs[0] = cfg.clone();
+
+        let launch_configs = plugin.launch_configurations(&root);
+        mock.set_run_configurations(launch_configs.into_iter().map(|c| c.config).collect());
+
+        // Launch twice with allow_multiple_instances = true
+        let op1 = plugin.launch_config(&cfg.id, false, &mock.invocation()).unwrap();
+        let op2 = plugin.launch_config(&cfg.id, false, &mock.invocation()).unwrap();
+        assert_ne!(op1, op2);
+        assert_eq!(plugin.sessions.len(), 2);
+        assert_eq!(plugin.sessions[0].instance_index, 1);
+        assert_eq!(plugin.sessions[1].instance_index, 2);
+
+        // Services view & details include deployments & tomcat-users tabs
+        let view = plugin
+            .render("smart-tomcat-pro-services", None, &mock.invocation())
+            .unwrap();
+        assert!(view.status.is_some());
+        let tabs = plugin
+            .detail(
+                "smart-tomcat-pro-services",
+                &format!("config:{}", cfg.id),
+                &mock.invocation(),
+            )
+            .unwrap();
+        assert_eq!(tabs.len(), 6);
+    }
+
+    #[test]
+    fn mock_host_download_tomcat_and_import_idea_pro() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/idea-pro"));
+        mock.add_file(
+            "/tmp/idea-pro/.idea/runConfigurations/TomcatPro.xml",
+            r#"<component name="ProjectRunConfigurationManager">
+                <configuration name="Pro App" type="com.github.yuezk.tomcat" factoryName="Smart Tomcat Pro">
+                    <option name="httpPort" value="8088" />
+                    <option name="httpsPort" value="8445" />
+                    <option name="preserveSessions" value="true" />
+                    <Deployment type="directory" name="web" path="$PROJECT_DIR$/src/main/webapp" contextPath="/web" />
+                </configuration>
+            </component>"#,
+        );
+
+        mock.on_process("java", move |args, _| {
+            let stdout = if args.iter().any(|a| a == "download-tomcat") {
+                r#"{
+                    "installedPath": "/tmp/tomcats/apache-tomcat-10.1.34",
+                    "alreadyInstalled": false,
+                    "sourceUrl": "https://dlcdn.apache.org/tomcat/tomcat-10/v10.1.34/bin/apache-tomcat-10.1.34.zip",
+                    "server": {
+                        "name": "Tomcat 10.1.34",
+                        "tomcatHome": "/tmp/tomcats/apache-tomcat-10.1.34",
+                        "serverInfo": "Apache Tomcat/10.1.34",
+                        "version": "10.1.34",
+                        "majorVersion": 10,
+                        "isTomee": false,
+                        "managedInstall": true,
+                        "defaultHttpPort": 8080,
+                        "defaultAdminPort": 8005,
+                        "importedUsers": []
+                    }
+                }"#
+                .to_owned()
+            } else {
+                "[]".to_owned()
+            };
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout,
+                stderr: String::new(),
+            })
+        });
+
+        let mut plugin = SmartTomcatProPlugin::default();
+        let ctx = mock.context("ruyimg.smart-tomcat-pro");
+        plugin.activate(&ctx).unwrap();
+
+        plugin
+            .handle(
+                "smart-tomcat-pro",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 1,
+                        "method": "downloadTomcat",
+                        "params": { "version": "10.1.34" }
+                    })
+                    .to_string(),
+                ),
+                &mock.invocation(),
+            )
+            .unwrap();
+        assert_eq!(plugin.servers.len(), 1);
+        assert!(plugin.servers[0].managed_install);
+
+        plugin
+            .handle(
+                "smart-tomcat-pro",
+                ViewEvent::Message(
+                    json!({
+                        "op": "rpc",
+                        "id": 2,
+                        "method": "importIdeaConfigs",
+                        "params": {}
+                    })
+                    .to_string(),
+                ),
+                &mock.invocation(),
+            )
+            .unwrap();
+        assert_eq!(plugin.configs.len(), 1);
+        assert_eq!(plugin.configs[0].http_port, 8088);
+        assert!(plugin.configs[0].ssl_enabled);
+        assert_eq!(plugin.configs[0].ssl_port, 8445);
+        assert!(plugin.configs[0].preserve_sessions);
+    }
+}
