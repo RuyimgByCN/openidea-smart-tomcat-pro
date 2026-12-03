@@ -1,7 +1,9 @@
 {
   "SmartTomcat Pro": "SmartTomcat Pro",
   "1:1 port of JetBrains SmartTomcat Pro for OpenIDEA: unlimited multi-deployments (Directory, Exploded, WAR, IntelliJ Artifact), Tomcat Server Manager with in-IDE Apache Tomcat download and managed tomcat-users.xml, Guided Trusted Localhost HTTPS (mkcert / Local Dev CA), JDK selection, Maven & Gradle integration, session preservation, multiple instances, Services tool window, and live Java Debug & HotSwap.": "1:1 完整移植 JetBrains SmartTomcat Pro 到 OpenIDEA：支持无限多应用部署（Directory、Exploded、WAR、IntelliJ Artifact）、Tomcat 服务器管理器（支持 IDE 内下载管理 Apache Tomcat 与配置 tomcat-users.xml 用户）、受信任本地 HTTPS 向导（mkcert / 本地开发 CA）、自定义 JDK 选择、Maven 与 Gradle 深度集成、重启保留 Session、多实例运行、Services 服务面板与 Java 实时调试/热替换。",
-  "0.1.0 — Initial release: full SmartTomcat Pro parity for OpenIDEA (multi-deployment Directory/Exploded/WAR/Artifact, Tomcat Server Manager with Download Tomcat & Imported/Managed tomcat-users.xml, Guided Trusted Localhost HTTPS wizard, per-config JDK selector, Before Launch task pipeline, session preservation, multiple instances, deploy Tomcat webapps option, Services tool window, and bilingual EN/zh-CN UI).": "0.1.0 — 首个正式版本：完整对齐 SmartTomcat Pro 全部功能（支持 Directory/Exploded/WAR/Artifact 多应用部署、内置 Apache Tomcat 下载管理、Imported/Managed tomcat-users.xml 用户管理、受信任本地 HTTPS 向导、JDK 选择、启动前任务编排、Session 持久化保留、允许运行多实例、部署 Tomcat webapps 目录、Services 服务面板与中英双语界面）。",
+  "0.2.0 — Native Run/Debug Configurations integration (API ^1.20): full custom SmartTomcat Pro form in Run | Edit Configurations via contributes.runConfigTypes, pre-launch spec materialization via prepareCommand, graceful DirectStop shutdown via stopCommand, and real-time validation gating via openidea.runConfig.setErrors.": "0.2.0 — 深度集成原生运行/调试配置（API ^1.20）：通过 contributes.runConfigTypes 在 Run | Edit Configurations 弹窗中直接渲染完整 SmartTomcat Pro 表单，支持 prepareCommand 启动前物化配置、stopCommand (DirectStop) 原生优雅停机与 openidea.runConfig.setErrors 实时表单校验拦截。",
+  "Run and debug web applications on Apache Tomcat / TomEE with multi-deployment, HTTPS, and Before Launch support": "在 Apache Tomcat / TomEE 上运行和调试 Web 应用，支持多应用部署、HTTPS 与启动前任务",
+  "Servers": "服务器",
   "SmartTomcat Pro Servers & Run Configurations": "SmartTomcat Pro 服务器与运行配置",
   "SmartTomcat Pro: Open Panel": "SmartTomcat Pro：打开配置面板",
   "SmartTomcat Pro: Manage Tomcat Servers": "SmartTomcat Pro：管理 Tomcat 服务器",
@@ -23,6 +25,7 @@
   "SmartTomcat Pro: Run Webapp Here": "SmartTomcat Pro：在此运行 Web 应用",
   "SmartTomcat Pro: Debug Webapp Here": "SmartTomcat Pro：在此调试 Web 应用",
   "SmartTomcat Pro: Create Configuration from Here": "SmartTomcat Pro：从当前位置创建配置",
+  "SmartTomcat Pro: Prepare Run Configuration": "SmartTomcat Pro：准备运行配置",
   "Display language": "显示语言",
   "UI language for the SmartTomcat Pro panel. Use auto to follow OpenIDEA's UI language.": "SmartTomcat Pro 面板界面语言。选择 auto 时跟随 OpenIDEA 默认界面语言。",
   "Default HTTP port": "默认 HTTP 端口",

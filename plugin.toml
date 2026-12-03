@@ -1,18 +1,19 @@
 id = "ruyimg.smart-tomcat-pro"
 name = "SmartTomcat Pro"
-version = "0.1.0"
+version = "0.2.0"
 description = "1:1 port of JetBrains SmartTomcat Pro for OpenIDEA: unlimited multi-deployments (Directory, Exploded, WAR, IntelliJ Artifact), Tomcat Server Manager with in-IDE Apache Tomcat download and managed tomcat-users.xml, Guided Trusted Localhost HTTPS (mkcert / Local Dev CA), JDK selection, Maven & Gradle integration, session preservation, multiple instances, Services tool window, and live Java Debug & HotSwap."
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat-pro"
 license = "Apache-2.0"
-change-notes = "0.1.0 — Initial release: full SmartTomcat Pro parity for OpenIDEA (multi-deployment Directory/Exploded/WAR/Artifact, Tomcat Server Manager with Download Tomcat & Imported/Managed tomcat-users.xml, Guided Trusted Localhost HTTPS wizard, per-config JDK selector, Before Launch task pipeline, session preservation, multiple instances, deploy Tomcat webapps option, Services tool window, and bilingual EN/zh-CN UI)."
+change-notes = "0.2.0 — Native Run/Debug Configurations integration (API ^1.20): full custom SmartTomcat Pro form in Run | Edit Configurations via contributes.runConfigTypes, pre-launch spec materialization via prepareCommand, graceful DirectStop shutdown via stopCommand, and real-time validation gating via openidea.runConfig.setErrors."
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat_pro.svg"
 icon-dark = "icons/tomcat_pro_dark.svg"
-engines.openidea = "^1.14"
+engines.openidea = "^1.20"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:smart-tomcat-pro",
+  "on-view:smart-tomcat-pro-config",
   "on-view:smart-tomcat-pro-services",
   "on-command:*",
   "on-file:**/WEB-INF/web.xml",
@@ -53,6 +54,23 @@ id = "smart-tomcat-pro-services"
 title = "SmartTomcat Pro"
 icon = "icons/tomcat_pro_service.svg"
 location = "services"
+
+[[contributes.runConfigTypes]]
+id = "smart-tomcat-pro-config"
+label = "SmartTomcat Pro"
+description = "Run and debug web applications on Apache Tomcat / TomEE with multi-deployment, HTTPS, and Before Launch support"
+group = "Servers"
+icon = "icons/tomcat_pro.svg"
+iconDark = "icons/tomcat_pro_dark.svg"
+web = "web/index.html"
+layout = "full"
+command = "java"
+debugAdapter = "java-debug"
+terminal = false
+ownsWorkingDirectory = true
+ownsEnvironment = true
+prepareCommand = "prepare-run-config"
+matchConfigPrefix = "cfg-"
 
 [[contributes.statusBar]]
 id = "smart-tomcat-pro-status"
@@ -186,6 +204,11 @@ category = "SmartTomcat Pro"
 [[contributes.commands]]
 id = "create-config-here"
 title = "SmartTomcat Pro: Create Configuration from Here"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "prepare-run-config"
+title = "SmartTomcat Pro: Prepare Run Configuration"
 category = "SmartTomcat Pro"
 
 # --- Menus ---

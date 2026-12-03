@@ -75,15 +75,50 @@ pub fn ensure_launcher_jar() -> Result<(String, String), Error> {
     Ok((dir, jar_path))
 }
 
-pub fn write_launch_spec(plugin_dir: &str, spec: &LaunchSpec) -> Result<String, Error> {
-    let hash = stable_hash_hex(&spec.project_root);
-    let safe_id = sanitize_config_id(&spec.config_id);
+pub fn launch_spec_path(plugin_dir: &str, project_root: &str, config_id: &str) -> String {
+    let hash = stable_hash_hex(project_root);
+    let safe_id = sanitize_config_id(config_id);
     let file_name = format!("spec-{hash}-{safe_id}.json");
-    let spec_path = join_host_path(plugin_dir, &file_name);
+    join_host_path(plugin_dir, &file_name)
+}
+
+pub fn write_launch_spec(plugin_dir: &str, spec: &LaunchSpec) -> Result<String, Error> {
+    let spec_path = launch_spec_path(plugin_dir, &spec.project_root, &spec.config_id);
     let payload = serde_json::to_string_pretty(spec)
         .map_err(|e| Error::Failed(format!("Failed to serialize launch spec: {e}")))?;
     host::fs::write_file(&spec_path, &payload)?;
     Ok(spec_path)
+}
+
+fn quote_stop_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@,+".contains(c))
+    {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+pub fn format_plugin_stop_command(
+    launcher_jar: &str,
+    admin_port: u16,
+    wait_port: Option<u16>,
+) -> Option<String> {
+    let jar = launcher_jar.trim();
+    if jar.is_empty() || admin_port == 0 {
+        return None;
+    }
+    let mut cmd = format!(
+        "java -cp {} io.openidea.smarttomcatpro.SmartTomcatProLauncher --action stop --admin-port {}",
+        quote_stop_arg(jar),
+        admin_port
+    );
+    if let Some(wp) = wait_port.filter(|&p| p > 0) {
+        cmd.push_str(&format!(" --wait-port {wp}"));
+    }
+    Some(cmd)
 }
 
 pub fn build_java_boot_args(
@@ -417,4 +452,29 @@ fn non_empty_error(stderr: &str, stdout: &str, fallback: &str) -> String {
         return out.to_owned();
     }
     fallback.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_shell_free_plugin_stop_command_and_skips_when_admin_disabled() {
+        assert_eq!(
+            format_plugin_stop_command("/opt/plugin dir/launcher's.jar", 8005, Some(8080)),
+            Some(
+                "java -cp '/opt/plugin dir/launcher'\\''s.jar' io.openidea.smarttomcatpro.SmartTomcatProLauncher --action stop --admin-port 8005 --wait-port 8080".to_owned()
+            )
+        );
+        assert_eq!(
+            format_plugin_stop_command("/opt/plugin/launcher.jar", 8005, None),
+            Some(
+                "java -cp /opt/plugin/launcher.jar io.openidea.smarttomcatpro.SmartTomcatProLauncher --action stop --admin-port 8005".to_owned()
+            )
+        );
+        assert_eq!(
+            format_plugin_stop_command("/opt/plugin/launcher.jar", 0, Some(8080)),
+            None
+        );
+    }
 }

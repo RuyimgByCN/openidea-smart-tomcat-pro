@@ -857,6 +857,14 @@ pub fn is_commonly_inherited_env(name: &str) -> bool {
             | "USERNAME"
             | "SSH_AUTH_SOCK"
             | "__CF_USER_TEXT_ENCODING"
+            | "LD_PRELOAD"
+            | "LD_AUDIT"
+            | "LD_LIBRARY_PATH"
+            | "DYLD_INSERT_LIBRARIES"
+            | "DYLD_LIBRARY_PATH"
+            | "DYLD_FRAMEWORK_PATH"
+            | "DYLD_FALLBACK_LIBRARY_PATH"
+            | "DYLD_FALLBACK_FRAMEWORK_PATH"
     )
 }
 
@@ -867,10 +875,14 @@ pub fn filter_safe_launch_env(
     let mut child_overrides = BTreeMap::new();
     for (k, v) in env_vars {
         let key = k.trim();
-        if key.is_empty() || key.len() > 256 || key.contains('=') || key.contains('\0') {
+        if key.is_empty()
+            || key.len() > 256
+            || key.contains(['=', '\0'])
+            || key.chars().any(char::is_whitespace)
+        {
             continue;
         }
-        if v.len() > 4096 || v.contains('\0') {
+        if v.len() > 32768 || v.contains('\0') {
             continue;
         }
         if is_commonly_inherited_env(key) || safe.len() >= 64 {

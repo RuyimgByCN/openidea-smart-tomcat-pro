@@ -18,6 +18,10 @@ import { LogsTab } from "./LogsTab";
 
 interface Props {
   t: I18nStrings;
+  mode?: "panel" | "run-config";
+  controlledDraft?: SmartTomcatProConfig | null;
+  onDraftChange?: (next: SmartTomcatProConfig) => void;
+  formErrors?: Record<string, string>;
   configs: SmartTomcatProConfig[];
   selectedId: string;
   onSelectConfig: (id: string) => void;
@@ -53,6 +57,10 @@ interface Props {
 
 export function ConfigEditor({
   t,
+  mode = "panel",
+  controlledDraft = null,
+  onDraftChange,
+  formErrors,
   configs,
   selectedId,
   onSelectConfig,
@@ -85,8 +93,11 @@ export function ConfigEditor({
   onOpenLogFile,
   onCopyText,
 }: Props) {
-  const active = configs.find((c) => c.id === selectedId) ?? configs[0] ?? null;
-  const [draft, setDraft] = useState<SmartTomcatProConfig | null>(active);
+  const isRunConfig = mode === "run-config";
+  const active = isRunConfig
+    ? controlledDraft
+    : (configs.find((c) => c.id === selectedId) ?? configs[0] ?? null);
+  const [localDraft, setLocalDraft] = useState<SmartTomcatProConfig | null>(active);
   const [draftId, setDraftId] = useState<string>(active?.id ?? "");
   const [dirty, setDirty] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -99,24 +110,37 @@ export function ConfigEditor({
   const [filePicker, setFilePicker] = useState<{ dir: string; entries: FileEntryItem[] } | null>(null);
   const [taskModal, setTaskModal] = useState<{ index: number; task: BeforeLaunchTask } | null>(null);
 
-  if (active && active.id !== draftId) {
-    setDraft(active);
+  if (!isRunConfig) {
+    if (active && active.id !== draftId) {
+      setLocalDraft(active);
+      setDraftId(active.id);
+      setDirty(false);
+      setValidationError(null);
+      setSelectedDepIdx(0);
+      setSelectedTaskIdx(0);
+    } else if (!active && localDraft !== null) {
+      setLocalDraft(null);
+      setDraftId("");
+      setDirty(false);
+    }
+  } else if (active && active.id !== draftId) {
     setDraftId(active.id);
-    setDirty(false);
-    setValidationError(null);
     setSelectedDepIdx(0);
     setSelectedTaskIdx(0);
-  } else if (!active && draft !== null) {
-    setDraft(null);
-    setDraftId("");
-    setDirty(false);
   }
+
+  const draft = isRunConfig ? (controlledDraft ?? null) : localDraft;
 
   const update = (patch: Partial<SmartTomcatProConfig>) => {
     if (!draft) return;
-    setDraft({ ...draft, ...patch });
-    setDirty(true);
-    setValidationError(null);
+    const next = { ...draft, ...patch };
+    if (isRunConfig) {
+      onDraftChange?.(next);
+    } else {
+      setLocalDraft(next);
+      setDirty(true);
+      setValidationError(null);
+    }
   };
 
   const handleSave = async (): Promise<boolean> => {
@@ -212,207 +236,237 @@ export function ConfigEditor({
     setSelectedTaskIdx(target);
   };
 
+  const externalErrors = isRunConfig && formErrors ? Object.values(formErrors).filter(Boolean) : [];
+  const displayedError = validationError ?? (externalErrors.length > 0 ? externalErrors[0] : null);
+
   return (
-    <div className="split-layout">
-      <div className="sidebar-list">
-        <button type="button" className="btn primary sm" onClick={() => void onCreateConfig()} disabled={busy}>
-          + {t.newConfig}
-        </button>
-        <button type="button" className="btn sm" onClick={() => void onImportIdeaConfigs()} disabled={busy}>
-          ⇣ {t.importIdea}
-        </button>
-        {configs.map((cfg) => {
-          const cfgSessions = sessions.filter((s) => s.configId === cfg.id);
-          const port = cfg.sslEnabled ? cfg.sslPort : cfg.httpPort;
-          const activeCount = cfg.deployments.filter((d) => d.active).length;
-          return (
-            <button
-              type="button"
-              key={cfg.id}
-              className={`sidebar-item ${draft?.id === cfg.id ? "active" : ""}`}
-              onClick={() => onSelectConfig(cfg.id)}
-            >
-              <span className="sidebar-item-title">{cfg.name}</span>
-              <span className="sidebar-item-meta">
-                <span>
-                  :{port} · {activeCount} app(s)
-                </span>
-                {cfgSessions.length > 0 ? (
-                  <span className={`badge ${cfgSessions.some((s) => s.debug) ? "debug" : "running"}`}>
-                    {cfgSessions.length > 1
-                      ? `${cfgSessions.length}×`
-                      : cfgSessions[0].debug
-                        ? t.debugBadge
-                        : t.runningBadge}
+    <div className={isRunConfig ? "run-config-editor" : "split-layout"}>
+      {!isRunConfig ? (
+        <div className="sidebar-list">
+          <button type="button" className="btn primary sm" onClick={() => void onCreateConfig()} disabled={busy}>
+            + {t.newConfig}
+          </button>
+          <button type="button" className="btn sm" onClick={() => void onImportIdeaConfigs()} disabled={busy}>
+            ⇣ {t.importIdea}
+          </button>
+          {configs.map((cfg) => {
+            const cfgSessions = sessions.filter((s) => s.configId === cfg.id);
+            const port = cfg.sslEnabled ? cfg.sslPort : cfg.httpPort;
+            const activeCount = cfg.deployments.filter((d) => d.active).length;
+            return (
+              <button
+                type="button"
+                key={cfg.id}
+                className={`sidebar-item ${draft?.id === cfg.id ? "active" : ""}`}
+                onClick={() => onSelectConfig(cfg.id)}
+              >
+                <span className="sidebar-item-title">{cfg.name}</span>
+                <span className="sidebar-item-meta">
+                  <span>
+                    :{port} · {activeCount} app(s)
                   </span>
-                ) : null}
-              </span>
-            </button>
-          );
-        })}
-      </div>
+                  {cfgSessions.length > 0 ? (
+                    <span className={`badge ${cfgSessions.some((s) => s.debug) ? "debug" : "running"}`}>
+                      {cfgSessions.length > 1
+                        ? `${cfgSessions.length}×`
+                        : cfgSessions[0].debug
+                          ? t.debugBadge
+                          : t.runningBadge}
+                    </span>
+                  ) : null}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
 
       <div>
         {!draft ? (
           <div className="empty-state">
             <p>{t.noConfigs}</p>
-            <div className="input-row" style={{ justifyContent: "center" }}>
-              <button type="button" className="btn primary" onClick={() => void onCreateConfig()} disabled={busy}>
-                + {t.newConfig}
-              </button>
-              <button type="button" className="btn" onClick={() => void onImportIdeaConfigs()} disabled={busy}>
-                ⇣ {t.importIdea}
-              </button>
-            </div>
+            {!isRunConfig ? (
+              <div className="input-row" style={{ justifyContent: "center" }}>
+                <button type="button" className="btn primary" onClick={() => void onCreateConfig()} disabled={busy}>
+                  + {t.newConfig}
+                </button>
+                <button type="button" className="btn" onClick={() => void onImportIdeaConfigs()} disabled={busy}>
+                  ⇣ {t.importIdea}
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : (
           <>
-            <div className="action-bar">
-              <button
-                type="button"
-                className="btn ok"
-                onClick={() => void handleRunOrDebug(false)}
-                disabled={busy}
-              >
-                ▶ {t.run}
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => void handleRunOrDebug(true)}
-                disabled={busy}
-              >
-                🐞 {t.debug}
-              </button>
-              {activeSessions.length > 0 ? (
-                <>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void onRestartConfig(draft.id)}
-                    disabled={busy}
-                  >
-                    ↻ {t.restart}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn danger"
-                    onClick={() => void onStopConfig(draft.id)}
-                    disabled={busy}
-                  >
-                    ■ {t.stop}
-                  </button>
-                </>
-              ) : null}
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void handleBuildOnly()}
-                disabled={busy}
-              >
-                ⚙ {t.build}
-              </button>
-              {activeDeployments.length <= 1 ? (
+            {!isRunConfig ? (
+              <div className="action-bar">
+                <button
+                  type="button"
+                  className="btn ok"
+                  onClick={() => void handleRunOrDebug(false)}
+                  disabled={busy}
+                >
+                  ▶ {t.run}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => void handleRunOrDebug(true)}
+                  disabled={busy}
+                >
+                  🐞 {t.debug}
+                </button>
+                {activeSessions.length > 0 ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void onRestartConfig(draft.id)}
+                      disabled={busy}
+                    >
+                      ↻ {t.restart}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn danger"
+                      onClick={() => void onStopConfig(draft.id)}
+                      disabled={busy}
+                    >
+                      ■ {t.stop}
+                    </button>
+                  </>
+                ) : null}
                 <button
                   type="button"
                   className="btn"
-                  onClick={() => void onOpenBrowser(draft.id)}
+                  onClick={() => void handleBuildOnly()}
                   disabled={busy}
-                  title={formatAppUrl(draft)}
                 >
-                  🌐 {t.openBrowser}
+                  ⚙ {t.build}
                 </button>
-              ) : (
-                <select
-                  style={{ width: "auto" }}
-                  value=""
-                  onChange={(e) => {
-                    if (e.target.value) {
-                      void onOpenBrowser(draft.id, e.target.value);
-                    }
-                  }}
+                {activeDeployments.length <= 1 ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void onOpenBrowser(draft.id)}
+                    disabled={busy}
+                    title={formatAppUrl(draft)}
+                  >
+                    🌐 {t.openBrowser}
+                  </button>
+                ) : (
+                  <select
+                    style={{ width: "auto" }}
+                    value=""
+                    onChange={(e) => {
+                      if (e.target.value) {
+                        void onOpenBrowser(draft.id, e.target.value);
+                      }
+                    }}
+                  >
+                    <option value="">🌐 {t.openBrowser}...</option>
+                    {activeDeployments.map((d) => (
+                      <option key={d.id} value={d.contextPath}>
+                        {d.name} ({formatDeploymentUrl(draft, d.contextPath)})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <span className="spacer" />
+                <button
+                  type="button"
+                  className={`btn ${dirty ? "primary" : ""}`}
+                  onClick={() => void handleSave()}
+                  disabled={busy}
                 >
-                  <option value="">🌐 {t.openBrowser}...</option>
-                  {activeDeployments.map((d) => (
-                    <option key={d.id} value={d.contextPath}>
-                      {d.name} ({formatDeploymentUrl(draft, d.contextPath)})
-                    </option>
-                  ))}
-                </select>
-              )}
-              <span className="spacer" />
-              <button
-                type="button"
-                className={`btn ${dirty ? "primary" : ""}`}
-                onClick={() => void handleSave()}
-                disabled={busy}
-              >
-                {dirty ? `${t.save} *` : t.saved}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => void onDuplicateConfig(draft.id)}
-                disabled={busy}
-              >
-                {t.duplicate}
-              </button>
-              <button
-                type="button"
-                className="btn danger"
-                onClick={() => void onDeleteConfig(draft.id)}
-                disabled={busy}
-              >
-                {t.delete}
-              </button>
-            </div>
+                  {dirty ? `${t.save} *` : t.saved}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void onDuplicateConfig(draft.id)}
+                  disabled={busy}
+                >
+                  {t.duplicate}
+                </button>
+                <button
+                  type="button"
+                  className="btn danger"
+                  onClick={() => void onDeleteConfig(draft.id)}
+                  disabled={busy}
+                >
+                  {t.delete}
+                </button>
+              </div>
+            ) : null}
 
-            {validationError ? (
+            {displayedError ? (
               <div className="banner error">
-                <span>{validationError}</span>
+                <span>{displayedError}</span>
               </div>
             ) : null}
 
             <div className="card" style={{ paddingBottom: 8 }}>
-              <div className="input-row" style={{ marginBottom: 8 }}>
-                <span className="field-label" style={{ flexShrink: 0 }}>
-                  {t.fields.name}
-                </span>
-                <input
-                  type="text"
-                  value={draft.name}
-                  onChange={(e) => update({ name: e.target.value })}
-                />
-                <label className="checkbox-label" style={{ flexShrink: 0 }}>
+              {!isRunConfig ? (
+                <div className="input-row" style={{ marginBottom: 8 }}>
+                  <span className="field-label" style={{ flexShrink: 0 }}>
+                    {t.fields.name}
+                  </span>
                   <input
-                    type="checkbox"
-                    checked={draft.allowMultipleInstances}
-                    onChange={(e) => update({ allowMultipleInstances: e.target.checked })}
+                    type="text"
+                    value={draft.name}
+                    onChange={(e) => update({ name: e.target.value })}
                   />
-                  {t.allowMultipleInstances}
-                </label>
-              </div>
+                  <label className="checkbox-label" style={{ flexShrink: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={draft.allowMultipleInstances}
+                      onChange={(e) => update({ allowMultipleInstances: e.target.checked })}
+                    />
+                    {t.allowMultipleInstances}
+                  </label>
+                </div>
+              ) : null}
 
-              <div className="sub-tabs" style={{ marginBottom: 0 }}>
-                <button
-                  type="button"
-                  className={`tab-btn ${subTab === "configuration" ? "active" : ""}`}
-                  onClick={() => setSubTab("configuration")}
-                >
-                  {t.configSubTabs.configuration}
-                </button>
-                <button
-                  type="button"
-                  className={`tab-btn ${subTab === "logs" ? "active" : ""}`}
-                  onClick={() => {
-                    setSubTab("logs");
-                    if (!activeLogs) {
-                      void onReadLogs(draft.id, "", 300, false);
-                    }
-                  }}
-                >
-                  {t.configSubTabs.logs}
-                </button>
+              <div
+                className="sub-tabs"
+                style={{
+                  marginBottom: 0,
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                }}
+              >
+                <div style={{ display: "flex", gap: 4 }}>
+                  <button
+                    type="button"
+                    className={`tab-btn ${subTab === "configuration" ? "active" : ""}`}
+                    onClick={() => setSubTab("configuration")}
+                  >
+                    {t.configSubTabs.configuration}
+                  </button>
+                  <button
+                    type="button"
+                    className={`tab-btn ${subTab === "logs" ? "active" : ""}`}
+                    onClick={() => {
+                      setSubTab("logs");
+                      if (!activeLogs) {
+                        void onReadLogs(draft.id, "", 300, false);
+                      }
+                    }}
+                  >
+                    {t.configSubTabs.logs}
+                  </button>
+                </div>
+                {isRunConfig ? (
+                  <label className="checkbox-label" style={{ flexShrink: 0, paddingBottom: 4 }}>
+                    <input
+                      type="checkbox"
+                      checked={draft.allowMultipleInstances}
+                      onChange={(e) => update({ allowMultipleInstances: e.target.checked })}
+                    />
+                    {t.allowMultipleInstances}
+                  </label>
+                ) : null}
               </div>
             </div>
 

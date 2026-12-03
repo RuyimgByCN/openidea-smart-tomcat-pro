@@ -1,8 +1,41 @@
-import { DEMO_SNAPSHOT, type InitPayload, type SmartTomcatProConfig } from "./types";
+import {
+  DEMO_SNAPSHOT,
+  type InitPayload,
+  type SmartTomcatProConfig,
+  type TomcatServer,
+} from "./types";
 
 export interface OpenIdeaTheme {
   dark: boolean;
   vars: Record<string, string>;
+}
+
+export interface RunConfigFormSnapshot {
+  id: string;
+  name: string;
+  kind: string;
+  typeId: string;
+  command: string;
+  args: string[];
+  cwd: string | null;
+  env: Record<string, string>;
+  params: Record<string, string>;
+  debugAdapter: string | null;
+  isTest: boolean;
+  allowParallel: boolean;
+  emulateTerminal: boolean;
+  stopCommand: string | null;
+  detected: boolean;
+  template: boolean;
+  projectRoot: string | null;
+}
+
+export interface OpenIdeaRunConfigApi {
+  get: () => Promise<RunConfigFormSnapshot>;
+  patch: (patch: Record<string, unknown>) => Promise<RunConfigFormSnapshot>;
+  setErrors: (errors: Record<string, string> | null) => Promise<void>;
+  setHeight: (height: number) => Promise<void>;
+  onChange: (fn: (state: RunConfigFormSnapshot) => void) => () => void;
 }
 
 export interface OpenIdeaApi {
@@ -10,6 +43,7 @@ export interface OpenIdeaApi {
   onMessage: (fn: (text: string) => void) => void;
   theme?: OpenIdeaTheme | null;
   onThemeChange?: (fn: (theme: OpenIdeaTheme) => void) => void;
+  runConfig?: OpenIdeaRunConfigApi;
 }
 
 declare global {
@@ -190,6 +224,91 @@ export function minJdkForTomcat(tomcatMajor: number): number {
     default:
       return 8;
   }
+}
+
+export function validateConfigFormErrors(
+  cfg: SmartTomcatProConfig,
+  servers: TomcatServer[] = [],
+  isTemplate = false,
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  if (!isTemplate && !cfg.name.trim()) {
+    errors.name = "Configuration name is required";
+  }
+
+  const selectedServer = cfg.serverId
+    ? (servers.find((s) => s.id === cfg.serverId) ?? null)
+    : null;
+  if (!isTemplate) {
+    if (!cfg.serverId.trim()) {
+      errors.serverId = "Configure and select a Tomcat Server";
+    } else if (servers.length > 0 && !selectedServer) {
+      errors.serverId = "Selected Tomcat Server is no longer configured";
+    }
+  }
+
+  if (!Number.isInteger(cfg.httpPort) || cfg.httpPort < 1 || cfg.httpPort > 65535) {
+    errors.httpPort = "HTTP port must be between 1 and 65535";
+  }
+  if (!Number.isInteger(cfg.adminPort) || cfg.adminPort < 0 || cfg.adminPort > 65535) {
+    errors.adminPort = "Admin port must be 0 (disabled) or between 1 and 65535";
+  }
+  if (cfg.ajpEnabled && (!Number.isInteger(cfg.ajpPort) || cfg.ajpPort < 1 || cfg.ajpPort > 65535)) {
+    errors.ajpPort = "AJP port must be between 1 and 65535";
+  }
+  if (cfg.sslEnabled && (!Number.isInteger(cfg.sslPort) || cfg.sslPort < 1 || cfg.sslPort > 65535)) {
+    errors.sslPort = "HTTPs port must be between 1 and 65535";
+  }
+
+  const usedPorts = new Set<number>();
+  const portCandidates: number[] = [];
+  if (Number.isInteger(cfg.httpPort) && cfg.httpPort > 0) portCandidates.push(cfg.httpPort);
+  if (Number.isInteger(cfg.adminPort) && cfg.adminPort > 0) portCandidates.push(cfg.adminPort);
+  if (cfg.ajpEnabled && Number.isInteger(cfg.ajpPort) && cfg.ajpPort > 0) {
+    portCandidates.push(cfg.ajpPort);
+  }
+  if (cfg.sslEnabled && Number.isInteger(cfg.sslPort) && cfg.sslPort > 0) {
+    portCandidates.push(cfg.sslPort);
+  }
+  for (const port of portCandidates) {
+    if (usedPorts.has(port)) {
+      errors.ports = `Port ${port} is assigned more than once across HTTP/Admin/AJP/HTTPs`;
+      break;
+    }
+    usedPorts.add(port);
+  }
+
+  const normBase = cfg.catalinaBase.trim().replace(/[/\\]+$/, "");
+  const normHome = selectedServer?.tomcatHome.trim().replace(/[/\\]+$/, "") ?? "";
+  if (normBase && normHome && normBase === normHome) {
+    errors.catalinaBase =
+      "CATALINA_BASE cannot be the same as CATALINA_HOME. Choose an isolated directory or leave it blank.";
+  }
+
+  if (!Number.isInteger(cfg.cacheMaxSize) || cfg.cacheMaxSize < 1024) {
+    errors.cacheMaxSize = "Cache max size must be at least 1024 KB";
+  }
+
+  const active = cfg.deployments.filter((d) => d.active);
+  if (!isTemplate && active.length === 0 && !cfg.deployTomcatApps) {
+    errors.deployments =
+      "Add and enable at least one deployment (or enable 'Deploy applications configured in Tomcat instance')";
+  } else {
+    const seen = new Set<string>();
+    for (const dep of active) {
+      if (!dep.sourcePath.trim()) {
+        errors.deployments = `Deployment '${dep.name || dep.id}' requires a source path`;
+        break;
+      }
+      const norm = normalizeContextPath(dep.contextPath);
+      if (seen.has(norm)) {
+        errors.deployments = `Duplicate active context path: ${norm}`;
+        break;
+      }
+      seen.add(norm);
+    }
+  }
+  return errors;
 }
 
 export function validateConfigForm(cfg: SmartTomcatProConfig): string | null {

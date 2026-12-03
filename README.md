@@ -1,11 +1,12 @@
 # SmartTomcat Pro for OpenIDEA (`ruyimg.smart-tomcat-pro`)
 
-1:1 port of JetBrains **SmartTomcat Pro** (`24555-smarttomcat-pro`) to OpenIDEA (`engines.openidea = "^1.14"`): unlimited multi-deployment Tomcat 7–11 & TomEE runner, **Directory / Exploded / WAR / IntelliJ Artifact** deployments, Tomcat Server Manager with in-IDE **Download Apache Tomcat** and **Imported / Managed `tomcat-users.xml`**, **Guided Trusted Localhost HTTPS**, **JDK Selection**, **Before Launch** Maven/Gradle pipeline, **Preserve Sessions**, **Allow Multiple Instances**, **Deploy Tomcat `webapps/`**, Services tool window, and live Java Debug & HotSwap.
+1:1 port of JetBrains **SmartTomcat Pro** (`24555-smarttomcat-pro`) to OpenIDEA (`engines.openidea = "^1.20"`): native **Run | Edit Configurations… → Servers → SmartTomcat Pro** form via `[[contributes.runConfigTypes]]`, pre-launch materialization (`prepareCommand`), graceful `DirectStop` shutdown (`stopCommand`), unlimited multi-deployment Tomcat 7–11 & TomEE runner, **Directory / Exploded / WAR / IntelliJ Artifact** deployments, Tomcat Server Manager with in-IDE **Download Apache Tomcat** and **Imported / Managed `tomcat-users.xml`**, **Guided Trusted Localhost HTTPS**, **JDK Selection**, **Before Launch** Maven/Gradle pipeline, **Preserve Sessions**, **Allow Multiple Instances**, **Deploy Tomcat `webapps/`**, Services tool window, and live Java Debug & HotSwap.
 
 ## Feature Parity with JetBrains SmartTomcat Pro
 
 | Feature | SmartTomcat Pro (JetBrains) | `openidea-smart-tomcat-pro` (`ruyimg.smart-tomcat-pro`) |
 | --- | --- | --- |
+| **Native Run/Debug Config Form** | Run/Debug Configurations dialog (`Servers -> SmartTomcat Pro`) | Full-layout custom Run Configuration form (`[[contributes.runConfigTypes]]` + `openidea.runConfig`) with real-time `setErrors` gating, `prepareCommand`, and `DirectStop` |
 | **Multi-Deployment** | Unlimited deployments per run config | Unlimited active/disabled deployments with context conflict validation |
 | **Deployment Sources** | Directory, Exploded, WAR, IntelliJ Artifact | Directory (Zero-WAR `StandardRoot`/`VirtualWebappLoader`), Exploded, `.war`, `.idea/artifacts/*.xml` |
 | **Tomcat Server Manager** | Multiple Tomcat instances (`General` + `Tomcat Users`) | Master-detail Server Manager (`General` + `Tomcat Users` tabs) |
