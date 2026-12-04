@@ -28,6 +28,7 @@ function parseTab(raw?: string): MainTabKey {
 }
 
 export function App() {
+  const [viewId, setViewId] = useState<string>("smart-tomcat-pro");
   const [snapshot, setSnapshot] = useState<UiSnapshot>(DEMO_SNAPSHOT);
   const [locale, setLocale] = useState(() => detectUiLocale());
   const [tab, setTab] = useState<MainTabKey>("config");
@@ -112,6 +113,9 @@ export function App() {
     void bridge
       .requestInit()
       .then((init) => {
+        if (typeof init.view === "string" && init.view) {
+          setViewId(init.view);
+        }
         setLocale(detectUiLocale(init.locale));
         setSnapshot(init.snapshot);
         const firstCfg = init.snapshot.configs[0]?.id ?? "";
@@ -275,6 +279,31 @@ export function App() {
       bridge.rpc<{ path: string | null }>("browseDirectory", { title, initial, relative }),
     );
     return res?.path ?? null;
+  };
+
+  const handleBrowseFile = async (
+    title: string,
+    extensions: string[],
+    filterName: string,
+    relative: boolean,
+  ): Promise<string | null> => {
+    const res = await runRpc(() =>
+      bridge.rpc<{ path: string | null }>("browseFile", {
+        title,
+        extensions,
+        filterName,
+        relative,
+      }),
+    );
+    return res?.path ?? null;
+  };
+
+  const handleOpenInRunConfigs = async (configId: string) => {
+    await runRpc(() => bridge.rpc("openInRunConfigs", { configId }));
+  };
+
+  const handleOpenSettings = async () => {
+    await runRpc(() => bridge.rpc("openSettings", {}));
   };
 
   const handleListFilesInDir = async (
@@ -452,6 +481,9 @@ export function App() {
         <button type="button" className="btn sm" onClick={() => void handleRefreshAll()} disabled={busy}>
           ↻ {t.refresh}
         </button>
+        <button type="button" className="btn sm" onClick={() => void handleOpenSettings()} disabled={busy}>
+          ⚙ {t.settings}
+        </button>
       </header>
 
       <nav className="tabs">
@@ -477,6 +509,43 @@ export function App() {
           </div>
         ) : null}
 
+        {viewId === "server-manager" ? (
+          <ServersTab
+            t={t}
+            servers={snapshot.servers}
+            selectedServerId={selectedServerId}
+            onSelectServer={setSelectedServerId}
+            busy={busy}
+            onDetectServers={handleDetectServers}
+            onAddServer={handleAddServer}
+            onOpenDownloadModal={() => setDownloadModalOpen(true)}
+            onUpdateServerName={handleUpdateServerName}
+            onSetDefault={handleSetDefaultServer}
+            onDeleteServer={handleDeleteServer}
+            onReloadUsers={handleReloadUsers}
+            onSaveManagedUsers={handleSaveManagedUsers}
+          />
+        ) : viewId === "https-wizard" ? (
+          <HttpsWizardModal
+            t={t}
+            initialKeystorePath={activeConfig?.sslKeystorePath ?? ""}
+            initialKeystorePass={activeConfig?.sslKeystorePass ?? "changeit"}
+            initialKeystoreAlias={activeConfig?.sslKeystoreAlias ?? "tomcat"}
+            busy={busy}
+            onInspectStatus={handleInspectHttpsStatus}
+            onSetupHttps={handleSetupHttps}
+            onCopyText={handleCopyText}
+            onApply={(patch) => {
+              if (activeConfig) {
+                void handleSaveConfig({ ...activeConfig, ...patch });
+              }
+            }}
+            onClose={() => setViewId("smart-tomcat-pro")}
+          />
+        ) : null}
+
+        {viewId !== "server-manager" && viewId !== "https-wizard" ? (
+        <>
         {tab === "config" ? (
           <ConfigEditor
             t={t}
@@ -502,6 +571,8 @@ export function App() {
             onBuildBeforeLaunch={handleBuildBeforeLaunch}
             onOpenBrowser={handleOpenBrowser}
             onBrowseDir={handleBrowseDir}
+            onBrowseFile={handleBrowseFile}
+            onOpenInRunConfigs={handleOpenInRunConfigs}
             onListFilesInDir={handleListFilesInDir}
             onAddServerByBrowse={() => handleAddServer()}
             onDetectJdks={handleDetectJdks}
@@ -553,6 +624,8 @@ export function App() {
             onOpenConfigFile={handleOpenConfigFile}
             onCopyText={handleCopyText}
           />
+        ) : null}
+        </>
         ) : null}
       </main>
 

@@ -270,7 +270,7 @@ public final class TomcatDownloader {
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(connectMs);
             conn.setReadTimeout(readMs);
-            conn.setRequestProperty("User-Agent", "OpenIDEA-SmartTomcatPro/0.1.0");
+            conn.setRequestProperty("User-Agent", "OpenIDEA-SmartTomcatPro/0.2.0");
             int status = conn.getResponseCode();
             if (status == HttpURLConnection.HTTP_MOVED_PERM
                     || status == HttpURLConnection.HTTP_MOVED_TEMP

@@ -10,10 +10,11 @@ use crate::console_rules::smart_tomcat_console_rules;
 use crate::gutter::compute_gutter_actions;
 use crate::launcher::{
     build_before_launch, build_java_boot_args, clean_cache, default_tomcat_install_dir,
-    detect_jdks, detect_servers, download_tomcat, effective_catalina_base, ensure_launcher_jar,
-    format_plugin_stop_command, https_setup, https_status, launch_spec_path, list_files_in_dir,
-    list_tomcat_versions, materialize_config, preview_config, probe_server, read_logs,
-    read_tomcat_users, stop_server, write_launch_spec,
+    detect_ide_jdks, detect_jdks, detect_servers, download_tomcat, effective_catalina_base,
+    ensure_launcher_jar, format_plugin_stop_command, https_setup, https_status,
+    is_path_inside_project, join_host_path, launch_spec_path, list_files_in_dir,
+    list_tomcat_versions, materialize_config, parse_java_major_version, preview_config,
+    probe_server, read_logs, read_tomcat_users, stop_server, write_launch_spec,
 };
 use crate::model::{
     BeforeLaunchTask, BeforeLaunchTaskKind, BeforeLaunchTaskSpec, DependencyCoord,
@@ -33,12 +34,14 @@ use crate::xml_gen::{
 };
 
 use openidea_plugin::details::{Details, Tab};
+use openidea_plugin::execution::RunConfigDraft;
 use openidea_plugin::language_features::{Document as LangDoc, GutterAction, LanguageFeatures};
 use openidea_plugin::views::{View, ViewEvent, Viewport, Views};
 use openidea_plugin::{
-    Context, Debugger, Error, Event, EventKind, Invocation, LaunchConfigurations,
-    NotificationLevel, PickItem, Plugin, PluginLaunchConfiguration, PluginRunConfiguration,
-    Project, host, register_plugin,
+    Context, Debugger, Error, Event, EventKind, FileDialog, FileFilter, Invocation,
+    LaunchConfigurations, NotificationLevel, PickItem, Plugin, PluginLaunchConfiguration,
+    PluginRunConfiguration, Project, RunAnything, RunAnythingItem, SubscriptionOptions, host,
+    register_plugin,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,6 +55,10 @@ const RUNNER_CONFIG_ID: &str = "smart-tomcat-pro-runner";
 const VIEW_PANEL_ID: &str = "smart-tomcat-pro";
 const VIEW_RUN_CONFIG_ID: &str = "smart-tomcat-pro-config";
 const VIEW_SERVICES_ID: &str = "smart-tomcat-pro-services";
+const VIEW_SERVER_MANAGER_ID: &str = "server-manager";
+const VIEW_HTTPS_WIZARD_ID: &str = "https-wizard";
+const RUN_CONFIG_TYPE_ID: &str = "smart-tomcat-pro-config";
+const JAVA_DEBUG_ADAPTER_ID: &str = "java-debug";
 
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +70,8 @@ struct RunConfigSnapshotInput {
     #[serde(default)]
     #[allow(dead_code)]
     kind: String,
+    #[serde(default)]
+    mode: Option<String>,
     #[serde(default)]
     params: BTreeMap<String, String>,
     #[serde(default)]
@@ -96,6 +105,7 @@ pub struct SmartTomcatProPlugin {
     configure_tip_dismissed: bool,
     pending_panel_action: Option<Value>,
     last_project_root: Option<String>,
+    java_major: Option<u32>,
     next_seq: u64,
     storage_loaded: bool,
 }
@@ -206,6 +216,12 @@ impl SmartTomcatProPlugin {
             }
             return Some(p);
         }
+        if let Some(p) = host::invoking_project() {
+            if let Ok(root) = p.root() {
+                self.last_project_root = Some(root);
+            }
+            return Some(p);
+        }
         if let Ok(list) = host::projects()
             && let Some(first) = list.into_iter().next()
         {
@@ -239,6 +255,79 @@ impl SmartTomcatProPlugin {
             self.scans.insert(root.clone(), scan);
         }
         Some(root)
+    }
+
+    fn host_java_is_9_or_newer(&mut self, project: Option<&Project>) -> bool {
+        if let Some(major) = self.java_major {
+            return major >= 9;
+        }
+        let cmd = openidea_plugin::host::Command::new("java").arg("-version");
+        let probed = host::run_command(&cmd, project, None).ok().and_then(|out| {
+            let combined = format!("{}\n{}", out.stderr, out.stdout);
+            parse_java_major_version(&combined)
+        });
+        if let Some(major) = probed {
+            self.java_major = Some(major);
+            return major >= 9;
+        }
+        false
+    }
+
+    fn stop_config_instance(
+        &mut self,
+        config_id: &str,
+        proj: Option<&Project>,
+    ) -> Result<(), Error> {
+        let active_ops: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| s.config_id == config_id && !s.operation_id.trim().is_empty())
+            .map(|s| s.operation_id.clone())
+            .collect();
+        let mut stopped_via_host = false;
+        for op_id in &active_ops {
+            if host::stop_run(op_id).is_ok() {
+                stopped_via_host = true;
+            }
+        }
+        if !stopped_via_host
+            && let Some(cfg) = self.configs.iter().find(|c| c.id == config_id).cloned()
+            && cfg.admin_port > 0
+        {
+            let wait_port = if cfg.ssl_enabled {
+                cfg.ssl_port
+            } else {
+                cfg.http_port
+            };
+            stop_server(cfg.admin_port, Some(wait_port), proj)?;
+        }
+        self.sessions.retain(|s| s.config_id != config_id);
+        Ok(())
+    }
+
+    fn upsert_native_run_config(&self, cfg: &SmartTomcatProConfig) -> Result<String, Error> {
+        let draft = RunConfigDraft {
+            id: Some(format!("cfg-{}", sanitize_config_id(&cfg.id))),
+            type_id: RUN_CONFIG_TYPE_ID.to_owned(),
+            name: if cfg.name.trim().is_empty() {
+                "SmartTomcat Pro".to_owned()
+            } else {
+                cfg.name.clone()
+            },
+            command: Some("java".to_owned()),
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            params: vec![
+                ("configId".to_owned(), cfg.id.clone()),
+                (
+                    "configJson".to_owned(),
+                    serde_json::to_string(cfg).unwrap_or_default(),
+                ),
+            ],
+            allow_parallel: cfg.allow_multiple_instances,
+        };
+        host::upsert_run_configuration(&draft)
     }
 
     fn ensure_jdks_loaded(&mut self, project: Option<&Project>, force: bool) {
@@ -518,11 +607,33 @@ impl SmartTomcatProPlugin {
 
         let (plugin_dir, launcher_jar) = ensure_launcher_jar()?;
         let apply_env_in_child = !cfg.env_vars.is_empty() || !cfg.pass_parent_envs;
-        let (server, catalina_base, spec) =
+        let (server, catalina_base, mut spec) =
             self.prepare_spec_for_config(&cfg, project.as_ref(), &eff_root, apply_env_in_child)?;
+        let is_debug_mode = snap
+            .mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("debug"));
+        let has_ide_default_jdk = project
+            .as_ref()
+            .is_some_and(|p| detect_ide_jdks(p).iter().any(|d| d.id == "ide-project-default"));
+        let needs_child_debug = is_debug_mode
+            && (!cfg.jre_home.trim().is_empty()
+                || apply_env_in_child
+                || !spec.child_env_overrides.is_empty()
+                || has_ide_default_jdk);
+        if needs_child_debug {
+            spec.debug_child = true;
+        }
         let spec_path = write_launch_spec(&plugin_dir, &spec)?;
-        let boot_args =
-            build_java_boot_args(&launcher_jar, &server, &cfg, &catalina_base, &spec_path);
+        let add_opens = self.host_java_is_9_or_newer(project.as_ref());
+        let boot_args = build_java_boot_args(
+            &launcher_jar,
+            &server,
+            &cfg,
+            &catalina_base,
+            &spec_path,
+            add_opens,
+        );
         let (safe_env_vec, _) = filter_safe_launch_env(&cfg.env_vars);
         let safe_env: BTreeMap<String, String> = safe_env_vec.into_iter().collect();
         let wait_port = if cfg.ssl_enabled {
@@ -532,15 +643,46 @@ impl SmartTomcatProPlugin {
         };
         let stop_command = format_plugin_stop_command(&launcher_jar, cfg.admin_port, Some(wait_port));
 
-        let patch = json!({
+        let mut patch = json!({
             "command": "java",
             "args": boot_args,
             "cwd": Value::Null,
             "env": safe_env,
-            "debugAdapter": "java-debug",
+            "debugAdapter": JAVA_DEBUG_ADAPTER_ID,
             "allowParallel": cfg.allow_multiple_instances,
             "stopCommand": stop_command,
         });
+        if needs_child_debug {
+            patch["javaDebug"] = json!({
+                "host": "127.0.0.1",
+                "timeoutMs": 30000,
+            });
+        }
+        if is_path_inside_project(&catalina_base, &eff_root) {
+            let logs_dir = join_host_path(&catalina_base, "logs");
+            let mut log_files = vec![json!({
+                "id": "catalina-out",
+                "title": "Catalina Out",
+                "path": join_host_path(&logs_dir, "catalina.out"),
+            })];
+            if let Some(p) = project.as_ref()
+                && let Ok(rel_logs) = p.find_files("**/logs/*.log", 8)
+            {
+                for rel in rel_logs {
+                    let abs = join_host_path(&eff_root, &rel);
+                    if is_path_inside_project(&abs, &logs_dir)
+                        && let Some(name) = rel.rsplit(['/', '\\']).next()
+                    {
+                        log_files.push(json!({
+                            "id": name,
+                            "title": name,
+                            "path": abs,
+                        }));
+                    }
+                }
+            }
+            patch["logFiles"] = Value::Array(log_files);
+        }
         Ok(Some(patch.to_string()))
     }
 
@@ -830,6 +972,7 @@ impl SmartTomcatProPlugin {
             env_vars: cfg.env_vars.clone(),
             pass_parent_envs: cfg.pass_parent_envs,
             apply_env_in_child,
+            debug_child: false,
             open_browser: cfg.open_browser,
             app_url: build_app_url(cfg),
             child_env_overrides,
@@ -1213,12 +1356,32 @@ impl SmartTomcatProPlugin {
         prompt_if_multiple: bool,
     ) -> Result<String, Error> {
         if let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) {
-            let cleaned = raw
+            let candidate = if raw.starts_with('{') {
+                serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("configId")
+                            .or_else(|| v.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| raw.to_owned())
+            } else {
+                raw.to_owned()
+            };
+            let cleaned = candidate
                 .strip_prefix("config:")
-                .or_else(|| raw.strip_prefix("deploy:").and_then(|r| r.split(':').next()))
-                .unwrap_or(raw);
-            if self.configs.iter().any(|c| c.id == cleaned) {
-                return Ok(cleaned.to_owned());
+                .or_else(|| candidate.strip_prefix("deploy:").and_then(|r| r.split(':').next()))
+                .or_else(|| candidate.strip_prefix("plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config:"))
+                .or_else(|| candidate.strip_prefix("plugin:ruyimg.smart-tomcat-pro:"))
+                .unwrap_or(&candidate);
+            let stripped_cfg = cleaned.strip_prefix("cfg-").unwrap_or(cleaned);
+            if let Some(found) = self.configs.iter().find(|c| {
+                c.id == cleaned
+                    || c.id == stripped_cfg
+                    || format!("cfg-{}", sanitize_config_id(&c.id)) == cleaned
+            }) {
+                return Ok(found.id.clone());
             }
         }
         let root = self
@@ -1277,15 +1440,7 @@ impl SmartTomcatProPlugin {
         if !cfg.allow_multiple_instances
             && self.sessions.iter().any(|s| s.config_id == cfg.id)
         {
-            if cfg.admin_port > 0 {
-                let wait_port = if cfg.ssl_enabled {
-                    cfg.ssl_port
-                } else {
-                    cfg.http_port
-                };
-                let _ = stop_server(cfg.admin_port, Some(wait_port), project.as_ref());
-            }
-            self.sessions.retain(|s| s.config_id != cfg.id);
+            let _ = self.stop_config_instance(&cfg.id, project.as_ref());
         }
 
         let (plugin_dir, launcher_jar) = ensure_launcher_jar()?;
@@ -1293,7 +1448,15 @@ impl SmartTomcatProPlugin {
         let (server, catalina_base, spec) =
             self.prepare_spec_for_config(&cfg, project.as_ref(), &root, apply_env_in_child)?;
         let spec_path = write_launch_spec(&plugin_dir, &spec)?;
-        let boot_args = build_java_boot_args(&launcher_jar, &server, &cfg, &catalina_base, &spec_path);
+        let add_opens = self.host_java_is_9_or_newer(project.as_ref());
+        let boot_args = build_java_boot_args(
+            &launcher_jar,
+            &server,
+            &cfg,
+            &catalina_base,
+            &spec_path,
+            add_opens,
+        );
 
         let op_id = if debug {
             let native_cfg_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
@@ -1355,17 +1518,7 @@ impl SmartTomcatProPlugin {
             .iter()
             .find(|s| s.config_id == config_id)
             .is_some_and(|s| s.debug);
-        if let Some(cfg) = self.configs.iter().find(|c| c.id == config_id).cloned() {
-            let wait_port = if cfg.ssl_enabled {
-                cfg.ssl_port
-            } else {
-                cfg.http_port
-            };
-            if cfg.admin_port > 0 {
-                let _ = stop_server(cfg.admin_port, Some(wait_port), proj.as_ref());
-            }
-            self.sessions.retain(|s| s.config_id != config_id);
-        }
+        let _ = self.stop_config_instance(config_id, proj.as_ref());
         self.launch_config(config_id, was_debug, ctx)
     }
 
@@ -1856,6 +2009,75 @@ impl SmartTomcatProPlugin {
                     Err(e) => Err(e.to_string()),
                 }
             }
+            "browseFile" => {
+                let title = params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Select File");
+                let extensions: Vec<String> = params
+                    .get("extensions")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let filter_name = params
+                    .get("filterName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Files")
+                    .to_owned();
+                let filters = if extensions.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![FileFilter {
+                        name: filter_name,
+                        extensions,
+                    }]
+                };
+                let dialog = FileDialog {
+                    save: false,
+                    name: None,
+                    filters,
+                };
+                match host::pick_file(title, &dialog) {
+                    Ok(Some(path)) => {
+                        let root = self.current_project_root();
+                        let rel = if params.get("relative").and_then(Value::as_bool) == Some(true)
+                            && !root.is_empty()
+                        {
+                            relative_path(&root, &path)
+                        } else {
+                            path
+                        };
+                        Ok(json!({ "path": rel }))
+                    }
+                    Ok(None) => Ok(json!({ "path": Value::Null })),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            "openSettings" => host::open_settings(None)
+                .map(|_| json!({ "opened": true }))
+                .map_err(|e| e.to_string()),
+            "openPermissions" => host::open_permissions()
+                .map(|_| json!({ "opened": true }))
+                .map_err(|e| e.to_string()),
+            "openInRunConfigs" => {
+                let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
+                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
+                    self.upsert_native_run_config(&cfg)
+                        .map_err(|e| e.to_string())
+                        .and_then(|saved_id| {
+                            host::open_edit_configurations(Some(&saved_id))
+                                .map(|_| json!({ "id": saved_id }))
+                                .map_err(|e| e.to_string())
+                        })
+                } else {
+                    Err("Configuration not found".into())
+                }
+            }
             "listFilesInDir" => {
                 let dir = params.get("dir").and_then(Value::as_str).unwrap_or("").trim();
                 let ext = params.get("ext").and_then(Value::as_str);
@@ -1884,27 +2106,14 @@ impl SmartTomcatProPlugin {
             "stopConfig" => {
                 let cfg_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
                 let proj = self.resolve_project(Some(ctx));
-                if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
-                    let wait_port = if cfg.ssl_enabled {
-                        cfg.ssl_port
-                    } else {
-                        cfg.http_port
-                    };
-                    if cfg.admin_port == 0 {
-                        self.sessions.retain(|s| s.config_id != cfg_id);
-                        let root = self.current_project_root();
-                        self.sync_ui_surfaces(Some(&root));
-                        Ok(self.build_snapshot_json(&root))
-                    } else {
-                        match stop_server(cfg.admin_port, Some(wait_port), proj.as_ref()) {
-                            Ok(()) => {
-                                self.sessions.retain(|s| s.config_id != cfg_id);
-                                let root = self.current_project_root();
-                                self.sync_ui_surfaces(Some(&root));
-                                Ok(self.build_snapshot_json(&root))
-                            }
-                            Err(e) => Err(e.to_string()),
+                if self.configs.iter().any(|c| c.id == cfg_id) {
+                    match self.stop_config_instance(cfg_id, proj.as_ref()) {
+                        Ok(()) => {
+                            let root = self.current_project_root();
+                            self.sync_ui_surfaces(Some(&root));
+                            Ok(self.build_snapshot_json(&root))
                         }
+                        Err(e) => Err(e.to_string()),
                     }
                 } else {
                     Err("Configuration not found".into())
@@ -2125,9 +2334,25 @@ impl Plugin for SmartTomcatProPlugin {
             self.storage_loaded = true;
         }
         if ctx.has("events") {
+            let _ = host::subscribe(EventKind::RunStarted);
             let _ = host::subscribe(EventKind::RunExited);
             let _ = host::subscribe(EventKind::SettingsChanged);
-            let _ = host::subscribe(EventKind::FilesChanged);
+            let _ = host::subscribe(EventKind::ProjectClosed);
+            let _ = host::subscribe_paths_with_options(
+                "files-changed",
+                &SubscriptionOptions {
+                    globs: vec![
+                        "**/pom.xml".to_owned(),
+                        "**/build.gradle*".to_owned(),
+                        "**/WEB-INF/web.xml".to_owned(),
+                        "**/*.war".to_owned(),
+                        ".idea/artifacts/*.xml".to_owned(),
+                        ".idea/runConfigurations/*.xml".to_owned(),
+                        ".run/*.run.xml".to_owned(),
+                    ],
+                    debounce_ms: Some(350),
+                },
+            );
         }
         self.sync_console_rules();
         let root = if ctx.has("project.read") {
@@ -2158,7 +2383,9 @@ impl Plugin for SmartTomcatProPlugin {
                 Ok(None)
             }
             "open-servers" => {
-                self.open_webview_tab("servers", json!({}), Some(ctx));
+                if host::reveal_view(VIEW_SERVER_MANAGER_ID).is_err() {
+                    self.open_webview_tab("servers", json!({}), Some(ctx));
+                }
                 Ok(None)
             }
             "download-tomcat" => {
@@ -2166,7 +2393,9 @@ impl Plugin for SmartTomcatProPlugin {
                 Ok(None)
             }
             "https-setup" => {
-                self.open_webview_tab("config", json!({ "openHttpsWizard": true }), Some(ctx));
+                if host::reveal_view(VIEW_HTTPS_WIZARD_ID).is_err() {
+                    self.open_webview_tab("config", json!({ "openHttpsWizard": true }), Some(ctx));
+                }
                 Ok(None)
             }
             "add-server" => self.cmd_add_server(ctx),
@@ -2239,21 +2468,10 @@ impl Plugin for SmartTomcatProPlugin {
             "stop-config" => {
                 let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
                 let proj = self.resolve_project(Some(ctx));
-                let cfg = self
-                    .configs
-                    .iter()
-                    .find(|c| c.id == cfg_id)
-                    .cloned()
-                    .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
-                let wait_port = if cfg.ssl_enabled {
-                    cfg.ssl_port
-                } else {
-                    cfg.http_port
-                };
-                if cfg.admin_port > 0 {
-                    stop_server(cfg.admin_port, Some(wait_port), proj.as_ref())?;
+                if !self.configs.iter().any(|c| c.id == cfg_id) {
+                    return Err(Error::NotFound("Configuration not found".into()));
                 }
-                self.sessions.retain(|s| s.config_id != cfg_id);
+                self.stop_config_instance(&cfg_id, proj.as_ref())?;
                 let root = self.current_project_root();
                 self.sync_ui_surfaces(Some(&root));
                 Ok(None)
@@ -2316,6 +2534,22 @@ impl Plugin for SmartTomcatProPlugin {
             "quick-debug-here" => self.cmd_quick_here(ctx, arg, Some(true)),
             "create-config-here" => self.cmd_quick_here(ctx, arg, None),
             "prepare-run-config" => self.cmd_prepare_run_config(ctx, arg),
+            "open-settings" => {
+                host::open_settings(None)?;
+                Ok(None)
+            }
+            "open-in-edit-configs" => {
+                let cfg_id = self.resolve_target_config_id(arg, ctx, true)?;
+                let cfg = self
+                    .configs
+                    .iter()
+                    .find(|c| c.id == cfg_id)
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
+                let saved_id = self.upsert_native_run_config(&cfg)?;
+                host::open_edit_configurations(Some(&saved_id))?;
+                Ok(Some(saved_id))
+            }
             _ => Err(Error::NotFound(format!("Unknown command: {id}"))),
         }
     }
@@ -2327,6 +2561,60 @@ impl Plugin for SmartTomcatProPlugin {
         let mut sessions_dirty = false;
 
         for event in events {
+            if let Some(started) = event.run_started() {
+                let raw_cfg = started
+                    .config
+                    .strip_prefix("plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config:")
+                    .or_else(|| started.config.strip_prefix("plugin:ruyimg.smart-tomcat-pro:"))
+                    .unwrap_or(&started.config);
+                let stripped_cfg = raw_cfg.strip_prefix("cfg-").unwrap_or(raw_cfg);
+                if let Some(cfg) = self
+                    .configs
+                    .iter()
+                    .find(|c| {
+                        c.id == started.config
+                            || c.id == raw_cfg
+                            || c.id == stripped_cfg
+                            || format!("cfg-{}", sanitize_config_id(&c.id)) == raw_cfg
+                    })
+                    .cloned()
+                    && !self
+                        .sessions
+                        .iter()
+                        .any(|s| s.operation_id == started.id && s.config_id == cfg.id)
+                {
+                    let instance_index = (self
+                        .sessions
+                        .iter()
+                        .filter(|s| s.config_id == cfg.id)
+                        .map(|s| s.instance_index)
+                        .max()
+                        .unwrap_or(0))
+                        + 1;
+                    let urls = build_all_app_urls(&cfg);
+                    let url = urls.first().cloned().unwrap_or_else(|| build_app_url(&cfg));
+                    if !cfg.allow_multiple_instances {
+                        self.sessions.retain(|s| s.config_id != cfg.id);
+                    }
+                    self.sessions.push(RunningSession {
+                        operation_id: started.id,
+                        config_id: cfg.id.clone(),
+                        config_name: cfg.name.clone(),
+                        instance_index,
+                        project_root: cfg.project_root.clone(),
+                        http_port: cfg.http_port,
+                        admin_port: cfg.admin_port,
+                        ssl_enabled: cfg.ssl_enabled,
+                        ssl_port: cfg.ssl_port,
+                        context_path: cfg.primary_context_path(),
+                        urls,
+                        debug: started.debug,
+                        url,
+                    });
+                    sessions_dirty = true;
+                }
+                continue;
+            }
             if let Some(exited) = event.run_exited() {
                 let before = self.sessions.len();
                 self.sessions.retain(|s| s.operation_id != exited.id);
@@ -2336,6 +2624,17 @@ impl Plugin for SmartTomcatProPlugin {
                 continue;
             }
             match event {
+                Event::ProjectClosed(closed_root) => {
+                    self.scans.remove(closed_root);
+                    if self.last_project_root.as_deref() == Some(closed_root.as_str()) {
+                        self.last_project_root = None;
+                    }
+                    let before = self.sessions.len();
+                    self.sessions.retain(|s| s.project_root != *closed_root);
+                    if self.sessions.len() != before {
+                        sessions_dirty = true;
+                    }
+                }
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     settings_dirty = true;
                 }
@@ -2384,6 +2683,7 @@ impl LaunchConfigurations for SmartTomcatProPlugin {
         let Ok((plugin_dir, launcher_jar)) = ensure_launcher_jar() else {
             return out;
         };
+        let add_opens = self.host_java_is_9_or_newer(None);
 
         for cfg in self.configs_for_root(project_root) {
             let Some(server) = self
@@ -2401,7 +2701,14 @@ impl LaunchConfigurations for SmartTomcatProPlugin {
             };
             let catalina_base = effective_catalina_base(&plugin_dir, &cfg, &eff_root);
             let spec_path = launch_spec_path(&plugin_dir, &eff_root, &cfg.id);
-            let args = build_java_boot_args(&launcher_jar, server, &cfg, &catalina_base, &spec_path);
+            let args = build_java_boot_args(
+                &launcher_jar,
+                server,
+                &cfg,
+                &catalina_base,
+                &spec_path,
+                add_opens,
+            );
             let (safe_env, _) = filter_safe_launch_env(&cfg.env_vars);
             let safe_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
             let display_name = cfg
@@ -2446,7 +2753,10 @@ impl Views for SmartTomcatProPlugin {
     ) -> Result<View, Error> {
         self.ensure_storage_loaded();
         match view {
-            VIEW_PANEL_ID | VIEW_RUN_CONFIG_ID => Ok(View::message("SmartTomcat Pro")),
+            VIEW_PANEL_ID
+            | VIEW_RUN_CONFIG_ID
+            | VIEW_SERVER_MANAGER_ID
+            | VIEW_HTTPS_WIZARD_ID => Ok(View::message("SmartTomcat Pro")),
             VIEW_SERVICES_ID => {
                 let root = self
                     .ensure_scanned(Some(ctx), false)
@@ -2519,7 +2829,11 @@ impl Views for SmartTomcatProPlugin {
                 }
                 _ => Ok(()),
             },
-            v if v == VIEW_PANEL_ID || v == VIEW_RUN_CONFIG_ID => {
+            v if v == VIEW_PANEL_ID
+                || v == VIEW_RUN_CONFIG_ID
+                || v == VIEW_SERVER_MANAGER_ID
+                || v == VIEW_HTTPS_WIZARD_ID =>
+            {
                 if let ViewEvent::Message(raw) = event
                     && let Ok(msg) = serde_json::from_str::<Value>(&raw)
                 {
@@ -2538,6 +2852,7 @@ impl Views for SmartTomcatProPlugin {
                             let snapshot = self.build_snapshot_json(&root);
                             let init = json!({
                                 "op": "init",
+                                "view": v,
                                 "locale": effective_locale(),
                                 "pending": pending,
                                 "snapshot": snapshot,
@@ -2596,12 +2911,166 @@ impl LanguageFeatures for SmartTomcatProPlugin {
     }
 }
 
+impl RunAnything for SmartTomcatProPlugin {
+    fn suggest(&mut self, project: &str, prefix: &str, text: &str) -> Vec<RunAnythingItem> {
+        self.ensure_storage_loaded();
+        let trimmed = text.trim();
+        let query = trimmed
+            .strip_prefix(prefix)
+            .unwrap_or(trimmed)
+            .trim()
+            .to_ascii_lowercase();
+        let mut items = Vec::new();
+        for cfg in self.configs_for_root(project) {
+            let port = if cfg.ssl_enabled { cfg.ssl_port } else { cfg.http_port };
+            let detail = format!(":{port}{}", cfg.primary_context_path());
+            let run_line = format!("{prefix} run {}", cfg.name);
+            if query.is_empty() || run_line.to_ascii_lowercase().contains(&query) {
+                items.push(RunAnythingItem {
+                    label: format!("run {}", cfg.name),
+                    detail: Some(format!("Run SmartTomcat Pro {detail}")),
+                    line: Some(run_line),
+                });
+            }
+            let dbg_line = format!("{prefix} debug {}", cfg.name);
+            if query.is_empty() || dbg_line.to_ascii_lowercase().contains(&query) {
+                items.push(RunAnythingItem {
+                    label: format!("debug {}", cfg.name),
+                    detail: Some(format!("Debug SmartTomcat Pro {detail}")),
+                    line: Some(dbg_line),
+                });
+            }
+            if self.sessions.iter().any(|s| s.config_id == cfg.id) {
+                let stop_line = format!("{prefix} stop {}", cfg.name);
+                if query.is_empty() || stop_line.to_ascii_lowercase().contains(&query) {
+                    items.push(RunAnythingItem {
+                        label: format!("stop {}", cfg.name),
+                        detail: Some(format!("Stop active Tomcat Pro {detail}")),
+                        line: Some(stop_line),
+                    });
+                }
+            }
+        }
+        for (cmd, desc) in [
+            ("open", "Open SmartTomcat Pro Panel"),
+            ("servers", "Manage Tomcat Servers & Downloads"),
+            ("https", "Trusted Localhost HTTPS Setup"),
+            ("detect", "Auto-Detect Tomcat Servers"),
+            ("new", "New SmartTomcat Pro Configuration"),
+        ] {
+            let line = format!("{prefix} {cmd}");
+            if query.is_empty() || line.to_ascii_lowercase().contains(&query) {
+                items.push(RunAnythingItem {
+                    label: cmd.to_owned(),
+                    detail: Some(desc.to_owned()),
+                    line: Some(line),
+                });
+            }
+        }
+        items
+    }
+
+    fn run(&mut self, project: &str, prefix: &str, line: &str) -> bool {
+        self.ensure_storage_loaded();
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix(prefix).unwrap_or(trimmed).trim();
+        let (verb, target_name) = if let Some((v, n)) = rest.split_once(char::is_whitespace) {
+            (v.trim().to_ascii_lowercase(), n.trim())
+        } else {
+            (rest.to_ascii_lowercase(), "")
+        };
+        match verb.as_str() {
+            "" | "open" => {
+                self.open_webview_tab("config", json!({}), None);
+                true
+            }
+            "servers" => {
+                if host::reveal_view(VIEW_SERVER_MANAGER_ID).is_err() {
+                    self.open_webview_tab("servers", json!({}), None);
+                }
+                true
+            }
+            "https" => {
+                if host::reveal_view(VIEW_HTTPS_WIZARD_ID).is_err() {
+                    self.open_webview_tab("config", json!({ "openHttpsWizard": true }), None);
+                }
+                true
+            }
+            "detect" => {
+                let proj = host::invoking_project().or_else(|| host::project_of(project));
+                if let Ok(found) = detect_servers(proj.as_ref()) {
+                    for p in found {
+                        self.upsert_server_from_probe(p, None);
+                    }
+                    self.sync_ui_surfaces(Some(project));
+                }
+                true
+            }
+            "new" => {
+                let cfg = self.create_default_config_for_root(project, None);
+                self.sync_ui_surfaces(Some(project));
+                self.open_webview_tab("config", json!({ "configId": cfg.id }), None);
+                true
+            }
+            "run" | "debug" => {
+                let is_debug = verb == "debug";
+                let cfgs = self.configs_for_root(project);
+                let target = cfgs
+                    .iter()
+                    .find(|c| {
+                        c.name.eq_ignore_ascii_case(target_name)
+                            || c.id == target_name
+                            || (!target_name.is_empty()
+                                && c.name
+                                    .to_ascii_lowercase()
+                                    .contains(&target_name.to_ascii_lowercase()))
+                    })
+                    .or_else(|| cfgs.first())
+                    .cloned();
+                if let Some(cfg) = target {
+                    let native_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
+                    let _ = host::start_run(&native_id, &[], is_debug);
+                    return true;
+                }
+                false
+            }
+            "stop" => {
+                let cfgs = self.configs_for_root(project);
+                let target = cfgs
+                    .iter()
+                    .find(|c| {
+                        c.name.eq_ignore_ascii_case(target_name)
+                            || c.id == target_name
+                            || (!target_name.is_empty()
+                                && c.name
+                                    .to_ascii_lowercase()
+                                    .contains(&target_name.to_ascii_lowercase()))
+                    })
+                    .or_else(|| cfgs.first())
+                    .cloned();
+                if let Some(cfg) = target {
+                    let proj = host::invoking_project().or_else(|| host::project_of(project));
+                    let _ = self.stop_config_instance(&cfg.id, proj.as_ref());
+                    self.sync_ui_surfaces(Some(project));
+                    return true;
+                }
+                false
+            }
+            _ => {
+                self.open_webview_tab("config", json!({}), None);
+                true
+            }
+        }
+    }
+}
+
 register_plugin!(
     SmartTomcatProPlugin,
     launch_configurations,
     views,
     details,
-    language_features
+    language_features,
+    run_anything
 );
 
 #[cfg(test)]
@@ -2963,5 +3432,134 @@ mod tests {
         assert!(plugin
             .run_command("prepare-run-config", &mock.invocation(), Some(&bad_arg))
             .is_err());
+    }
+
+    #[test]
+    fn mock_host_pro_api21_debug_child_log_files_run_anything_and_project_closed() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+            "build.read",
+        ]);
+        mock.set_project_root(Some("/tmp/pro-api21"));
+        mock.add_file(
+            "/tmp/pro-api21/pom.xml",
+            "<project><groupId>com.example</groupId><artifactId>pro-api21</artifactId><packaging>war</packaging></project>",
+        );
+        mock.add_file(
+            "/tmp/pro-api21/src/main/webapp/WEB-INF/web.xml",
+            "<web-app/>",
+        );
+        mock.on_process("java", |args, _| {
+            if args.iter().any(|a| a == "-version") {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: "openjdk version \"21.0.5\"\n".to_owned(),
+                })
+            } else {
+                Ok(ProcessOutput {
+                    status: Some(0),
+                    stdout: "[]".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        });
+
+        let mut plugin = SmartTomcatProPlugin::default();
+        let ctx = mock.context("ruyimg.smart-tomcat-pro");
+        plugin.activate(&ctx).unwrap();
+        plugin.servers.push(TomcatServer {
+            id: "srv-pro-10".into(),
+            name: "Tomcat Pro 10".into(),
+            tomcat_home: "/opt/tomcat10".into(),
+            version: "10.1.57".into(),
+            major_version: 10,
+            is_tomee: false,
+            managed_install: false,
+            default_http_port: 8080,
+            default_admin_port: 8005,
+            is_default: true,
+            imported_users: Vec::new(),
+            managed_users: Vec::new(),
+        });
+
+        let root = plugin.ensure_scanned(Some(&mock.invocation()), true).unwrap();
+        let mut cfg = plugin.create_default_config_for_root(&root, None);
+        cfg.jre_home = "/synthetic/jdk-21".into();
+        cfg.catalina_base = format!("{root}/.smart-tomcat-pro-base");
+        plugin.configs[0] = cfg.clone();
+
+        // 1. Debug mode with custom JDK & project-local catalinaBase emits javaDebug + debugChild + logFiles
+        let dbg_snap = json!({
+            "id": format!("plugin:ruyimg.smart-tomcat-pro:cfg-{}", sanitize_config_id(&cfg.id)),
+            "name": cfg.name,
+            "kind": "plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config",
+            "mode": "debug",
+            "params": {
+                "configJson": serde_json::to_string(&cfg).unwrap(),
+                "configId": cfg.id,
+            },
+            "projectRoot": root,
+        });
+        let reply = plugin
+            .run_command("prepare-run-config", &mock.invocation(), Some(&dbg_snap.to_string()))
+            .unwrap()
+            .unwrap();
+        let patch: Value = serde_json::from_str(&reply).unwrap();
+        let java_debug = patch.get("javaDebug").expect("javaDebug present");
+        assert_eq!(java_debug.get("host").and_then(Value::as_str), Some("127.0.0.1"));
+        assert!(java_debug.get("port").is_none());
+        let log_files = patch.get("logFiles").and_then(Value::as_array).expect("logFiles present");
+        assert!(!log_files.is_empty());
+
+        let args: Vec<&str> = patch
+            .get("args")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let spec_idx = args.iter().position(|a| *a == "--spec").unwrap();
+        let spec_json: Value =
+            serde_json::from_str(&host::fs::read_file(args[spec_idx + 1]).unwrap()).unwrap();
+        assert_eq!(spec_json.get("debugChild").and_then(Value::as_bool), Some(true));
+
+        // 2. run-started + admin_port==0 stopConfig cleanup + runConsole.toolbar JSON resolution
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "run-started".to_owned(),
+                data: json!({
+                    "id": "pro-run-7",
+                    "config": format!("cfg-{}", sanitize_config_id(&cfg.id)),
+                    "debug": true
+                })
+                .to_string(),
+            }],
+            &mock.invocation(),
+        );
+        assert_eq!(plugin.sessions.len(), 1);
+        assert_eq!(plugin.sessions[0].operation_id, "pro-run-7");
+        let resolved = plugin
+            .resolve_target_config_id(
+                Some(&json!({ "id": "pro-run-7", "configId": cfg.id }).to_string()),
+                &mock.invocation(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(resolved, cfg.id);
+
+        // 3. RunAnything + ProjectClosed
+        let suggestions = plugin.suggest(&root, "tomcat-pro", "tomcat-pro run");
+        assert!(suggestions.iter().any(|item| item.line.as_deref() == Some(&format!("tomcat-pro run {}", cfg.name))));
+
+        plugin.handle_events(
+            &[Event::ProjectClosed(root.clone())],
+            &mock.invocation(),
+        );
+        assert!(!plugin.scans.contains_key(&root));
+        assert!(plugin.sessions.is_empty());
     }
 }

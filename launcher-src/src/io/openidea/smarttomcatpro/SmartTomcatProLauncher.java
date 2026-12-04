@@ -327,15 +327,12 @@ public final class SmartTomcatProLauncher {
         String currentJavaHome = canonicalOrRaw(System.getProperty("java.home", ""));
         boolean customJre = !jreHome.isEmpty() && !canonicalOrRaw(jreHome).equals(currentJavaHome);
         boolean jdwpActive = isJdwpActive();
+        boolean debugChild = JsonUtil.bool(spec, "debugChild", false);
 
-        boolean needsChildProcess = (customJre && !jdwpActive)
+        boolean needsChildProcess = customJre
+                || debugChild
                 || (!jdwpActive && (!passParentEnvs || !childEnvOverrides.isEmpty()
                         || (applyEnvInChild && !envVars.isEmpty())));
-
-        if (customJre && jdwpActive) {
-            System.out.println("[SmartTomcat Pro] Note: Debug session uses OpenIDEA's JDWP JDK (" + currentJavaHome
-                    + "); custom JDK (" + jreHome + ") applies to Run mode.");
-        }
 
         if (needsChildProcess) {
             runTomcatInChildProcess(spec, prep, jreHome, passParentEnvs, envVars, childEnvOverrides);
@@ -428,18 +425,21 @@ public final class SmartTomcatProLauncher {
         }
     }
 
-    private static void runTomcatInChildProcess(
+    static List<String> buildChildTomcatCommand(
             Map<String, Object> spec,
             PreparedConfig prep,
-            String jreHome,
-            boolean passParentEnvs,
-            Map<String, String> envVars,
-            Map<String, String> envOverrides) throws Exception {
+            String jreHome) {
         String javaBin = findJavaBinary(jreHome);
+        boolean childIsJava9Plus = isJava9OrNewer(javaBin);
         List<String> cmd = new ArrayList<String>();
         cmd.add(javaBin);
         cmd.add("-XX:+IgnoreUnrecognizedVMOptions");
-        if (isJava9OrNewer(javaBin)) {
+        if (JsonUtil.bool(spec, "debugChild", false)) {
+            cmd.add(childIsJava9Plus
+                    ? "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0"
+                    : "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=0");
+        }
+        if (childIsJava9Plus) {
             cmd.add("--add-opens=java.base/java.lang=ALL-UNNAMED");
             cmd.add("--add-opens=java.base/java.io=ALL-UNNAMED");
             cmd.add("--add-opens=java.base/java.util=ALL-UNNAMED");
@@ -466,6 +466,17 @@ public final class SmartTomcatProLauncher {
         cmd.add(cp);
         cmd.add("org.apache.catalina.startup.Bootstrap");
         cmd.add("start");
+        return cmd;
+    }
+
+    private static void runTomcatInChildProcess(
+            Map<String, Object> spec,
+            PreparedConfig prep,
+            String jreHome,
+            boolean passParentEnvs,
+            Map<String, String> envVars,
+            Map<String, String> envOverrides) throws Exception {
+        List<String> cmd = buildChildTomcatCommand(spec, prep, jreHome);
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
         pb.directory(prep.catalinaBase);
@@ -800,7 +811,8 @@ public final class SmartTomcatProLauncher {
                 sslKeystoreType,
                 sslKeystoreAlias,
                 majorVersion,
-                uriEncoding
+                uriEncoding,
+                !preserveCustomConf
         );
 
         File sourceUsersXml = new File(catalinaBase, "conf/tomcat-users.xml");

@@ -1,0 +1,6 @@
+## 0.3.0（适配 OpenIDEA API 1.21）
+
+- 升级插件清单与 SDK 至 OpenIDEA API 1.21（`engines.openidea = "^1.21"`）。
+- 新增自定义 JDK 动态环回调试（`debugChild` + 动态 `javaDebug`）、控制台日志文件跳转以及原生 `run-started` / `run-exited` 生命周期与 `stop_run` 停止支持。
+- 集成 IDE 托管 JDK（`build.sdks`）、构建产物（`build.artifacts`）、原生文件选择框、Run Anything（`tomcat-pro`）、Run Console 工具栏与原生弹窗视图。
+- 补充 `[capabilities.reasons]` 权限说明、分段设置控件及防抖文件订阅。

@@ -2,7 +2,7 @@ use crate::model::{
     DependencyCoord, DeploymentKind, DeploymentSpec, DetectedArtifact, ImportedIdeaConfig,
     ProjectScan, normalize_context_path, stable_hash_hex,
 };
-use openidea_plugin::Project;
+use openidea_plugin::{ArtifactKind, Project};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn strip_bom(text: &str) -> &str {
@@ -241,6 +241,8 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
         }
     }
 
+    enrich_artifacts_with_ide_artifacts(project, &root, &mut artifacts_by_key);
+
     let build_tool = if has_maven {
         "maven".to_owned()
     } else if has_gradle {
@@ -255,6 +257,57 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
         artifacts: artifacts_by_key.into_values().collect(),
         module_paths: module_paths.into_iter().collect(),
         build_tool,
+    }
+}
+
+pub fn enrich_artifacts_with_ide_artifacts(
+    project: &Project,
+    root: &str,
+    artifacts_by_key: &mut BTreeMap<String, DetectedArtifact>,
+) {
+    let Ok(ide_artifacts) = project.artifacts() else {
+        return;
+    };
+    for art in ide_artifacts {
+        let kind = match art.kind {
+            ArtifactKind::War => DeploymentKind::War,
+            ArtifactKind::WarExploded => DeploymentKind::Exploded,
+            ArtifactKind::Jar => continue,
+        };
+        let out_dir = art.output_directory.trim();
+        if out_dir.is_empty() {
+            continue;
+        }
+        let rel = relative_path(root, out_dir).replace('\\', "/");
+        let mod_path = if art.module.trim().is_empty() {
+            ".".to_owned()
+        } else {
+            art.module.trim().to_owned()
+        };
+        let ctx_name = clean_context_name(&art.name);
+        insert_artifact(
+            artifacts_by_key,
+            DetectedArtifact {
+                id: if art.id.trim().is_empty() {
+                    make_artifact_id(kind.as_str(), &rel)
+                } else {
+                    art.id.clone()
+                },
+                kind,
+                name: art.name,
+                source_path: rel,
+                module_path: mod_path,
+                module_key: String::new(),
+                suggested_context_path: format!("/{ctx_name}"),
+                build_tool: art.tool,
+                has_web_xml: true,
+                packaging: match art.kind {
+                    ArtifactKind::War => "war".to_owned(),
+                    ArtifactKind::WarExploded => "war-exploded".to_owned(),
+                    ArtifactKind::Jar => "jar".to_owned(),
+                },
+            },
+        );
     }
 }
 
@@ -591,8 +644,8 @@ fn parse_idea_options(body: &str, project_root: &str, out: &mut ImportedIdeaConf
                 out.preserve_sessions = expanded == "true";
             }
             "extraClassPath" => {
-                for p in expanded.split([';', ':']).map(str::trim).filter(|s| !s.is_empty()) {
-                    out.extra_classpath.push(p.to_owned());
+                for p in split_classpath_entries(&expanded) {
+                    out.extra_classpath.push(p);
                 }
             }
             _ => {}
@@ -654,6 +707,11 @@ fn parse_idea_options(body: &str, project_root: &str, out: &mut ImportedIdeaConf
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| basename(&path).to_owned());
 
+        let context_xml_path = xml_attr(block, "contextXmlPath")
+            .or_else(|| extract_option_value(block, "contextXmlPath"))
+            .map(|v| expand_project_dir(&v, project_root))
+            .unwrap_or_default();
+
         out.deployments.push(DeploymentSpec {
             id: format!("dep-imp-{dep_idx}"),
             active,
@@ -664,7 +722,7 @@ fn parse_idea_options(body: &str, project_root: &str, out: &mut ImportedIdeaConf
             module_path: ".".to_owned(),
             module_key: String::new(),
             artifact_id: String::new(),
-            context_xml_path: String::new(),
+            context_xml_path,
         });
     }
 
@@ -728,6 +786,43 @@ fn parse_idea_options(body: &str, project_root: &str, out: &mut ImportedIdeaConf
             out.env_vars.insert(k, v);
         }
     }
+}
+
+fn split_classpath_entries(raw: &str) -> Vec<String> {
+    if raw.contains(';') {
+        return raw
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ':' {
+            let trimmed = cur.trim();
+            let is_win_drive = trimmed.len() == 1
+                && trimmed.chars().next().is_some_and(|d| d.is_ascii_alphabetic())
+                && matches!(chars.peek(), Some('\\' | '/'));
+            if is_win_drive {
+                cur.push(c);
+                continue;
+            }
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_owned());
+            }
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+    out
 }
 
 fn extract_option_value(body: &str, key: &str) -> Option<String> {
@@ -1074,5 +1169,36 @@ mod tests {
         assert_eq!(clean_context_name("shop-web_war_exploded"), "shop-web");
         assert_eq!(clean_context_name("shop-web:war exploded"), "shop-web");
         assert_eq!(clean_context_name("api-service.war"), "api-service");
+    }
+
+    #[test]
+    fn splits_windows_and_unix_extra_classpath_and_reads_context_xml_path() {
+        assert_eq!(
+            split_classpath_entries(r"C:\libs\a.jar;D:\libs\b.jar"),
+            vec![r"C:\libs\a.jar", r"D:\libs\b.jar"]
+        );
+        assert_eq!(
+            split_classpath_entries(r"C:\libs\only.jar"),
+            vec![r"C:\libs\only.jar"]
+        );
+        assert_eq!(
+            split_classpath_entries("/a/1.jar:/b/2.jar"),
+            vec!["/a/1.jar", "/b/2.jar"]
+        );
+
+        let xml = r#"
+        <project>
+          <component name="RunManager">
+            <configuration name="Win Pro" type="com.github.yuezk.tomcat" factoryName="Smart Tomcat Pro">
+              <option name="extraClassPath" value="C:\libs\only.jar" />
+              <Deployment type="directory" name="web" path="$PROJECT_DIR$/web" contextPath="/web" contextXmlPath="$PROJECT_DIR$/conf/ctx.xml" />
+            </configuration>
+          </component>
+        </project>
+        "#;
+        let parsed = parse_idea_smart_tomcat_xml(xml, "/repo");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].extra_classpath, vec![r"C:\libs\only.jar"]);
+        assert_eq!(parsed[0].deployments[0].context_xml_path, "conf/ctx.xml");
     }
 }

@@ -217,6 +217,7 @@ export interface UiSnapshot {
 
 export interface InitPayload {
   op: "init";
+  view?: string;
   locale: string;
   pending: { tab?: string; extra?: Record<string, unknown> } | null;
   snapshot: UiSnapshot;

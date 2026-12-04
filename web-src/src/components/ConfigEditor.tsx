@@ -44,6 +44,13 @@ interface Props {
   onBuildBeforeLaunch: (id: string) => Promise<void>;
   onOpenBrowser: (id: string, contextPath?: string) => Promise<void>;
   onBrowseDir: (title: string, initial: string, relative: boolean) => Promise<string | null>;
+  onBrowseFile?: (
+    title: string,
+    extensions: string[],
+    filterName: string,
+    relative: boolean,
+  ) => Promise<string | null>;
+  onOpenInRunConfigs?: (id: string) => Promise<void>;
   onListFilesInDir: (dir: string, ext?: string) => Promise<{ dir: string; entries: FileEntryItem[] }>;
   onAddServerByBrowse: () => Promise<void>;
   onDetectJdks: () => Promise<void>;
@@ -83,6 +90,8 @@ export function ConfigEditor({
   onBuildBeforeLaunch,
   onOpenBrowser,
   onBrowseDir,
+  onBrowseFile,
+  onOpenInRunConfigs,
   onListFilesInDir,
   onAddServerByBrowse,
   onDetectJdks,
@@ -389,6 +398,16 @@ export function ConfigEditor({
                 >
                   {t.duplicate}
                 </button>
+                {onOpenInRunConfigs ? (
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void onOpenInRunConfigs(draft.id)}
+                    disabled={busy}
+                  >
+                    ↗ {t.editInRunConfigs}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="btn danger"
@@ -789,13 +808,33 @@ export function ConfigEditor({
                           <>
                             <div className="field">
                               <label className="field-label">{t.fields.sslKeystorePath}</label>
-                              <input
-                                type="text"
-                                className="mono"
-                                value={draft.sslKeystorePath}
-                                placeholder={t.fields.sslKeystorePlaceholder}
-                                onChange={(e) => update({ sslKeystorePath: e.target.value })}
-                              />
+                              <div className="input-row">
+                                <input
+                                  type="text"
+                                  className="mono"
+                                  value={draft.sslKeystorePath}
+                                  placeholder={t.fields.sslKeystorePlaceholder}
+                                  onChange={(e) => update({ sslKeystorePath: e.target.value })}
+                                />
+                                {onBrowseFile ? (
+                                  <button
+                                    type="button"
+                                    className="btn sm"
+                                    disabled={busy}
+                                    onClick={async () => {
+                                      const picked = await onBrowseFile(
+                                        t.fields.sslKeystorePath,
+                                        ["p12", "pfx", "jks", "keystore"],
+                                        "Keystore",
+                                        false,
+                                      );
+                                      if (picked) update({ sslKeystorePath: picked });
+                                    }}
+                                  >
+                                    {t.browse}
+                                  </button>
+                                ) : null}
+                              </div>
                             </div>
                             <div className="field">
                               <label className="field-label">{t.fields.sslKeystorePass}</label>
@@ -805,6 +844,16 @@ export function ConfigEditor({
                                 value={draft.sslKeystorePass}
                                 placeholder="changeit"
                                 onChange={(e) => update({ sslKeystorePass: e.target.value })}
+                              />
+                            </div>
+                            <div className="field full">
+                              <label className="field-label">{t.fields.sslKeystoreAlias}</label>
+                              <input
+                                type="text"
+                                className="mono"
+                                value={draft.sslKeystoreAlias}
+                                placeholder="tomcat"
+                                onChange={(e) => update({ sslKeystoreAlias: e.target.value })}
                               />
                             </div>
                           </>
@@ -1312,6 +1361,28 @@ export function ConfigEditor({
                   >
                     {t.deploymentsSection.browseDir}
                   </button>
+                  {onBrowseFile ? (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={async () => {
+                        const p = await onBrowseFile(
+                          t.deploymentsSection.sourcePath,
+                          ["war", "xml"],
+                          "Webapp Archive / Context",
+                          true,
+                        );
+                        if (p) {
+                          setDepModal({
+                            ...depModal,
+                            dep: { ...depModal.dep, sourcePath: p },
+                          });
+                        }
+                      }}
+                    >
+                      {t.browseFile}
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="btn sm"
@@ -1369,18 +1440,42 @@ export function ConfigEditor({
 
               <div className="field full">
                 <label className="field-label">{t.deploymentsSection.contextXmlPath}</label>
-                <input
-                  type="text"
-                  className="mono"
-                  value={depModal.dep.contextXmlPath}
-                  placeholder={t.deploymentsSection.contextXmlPlaceholder}
-                  onChange={(e) =>
-                    setDepModal({
-                      ...depModal,
-                      dep: { ...depModal.dep, contextXmlPath: e.target.value },
-                    })
-                  }
-                />
+                <div className="input-row">
+                  <input
+                    type="text"
+                    className="mono"
+                    value={depModal.dep.contextXmlPath}
+                    placeholder={t.deploymentsSection.contextXmlPlaceholder}
+                    onChange={(e) =>
+                      setDepModal({
+                        ...depModal,
+                        dep: { ...depModal.dep, contextXmlPath: e.target.value },
+                      })
+                    }
+                  />
+                  {onBrowseFile ? (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={async () => {
+                        const picked = await onBrowseFile(
+                          t.deploymentsSection.contextXmlPath,
+                          ["xml"],
+                          "XML",
+                          true,
+                        );
+                        if (picked) {
+                          setDepModal({
+                            ...depModal,
+                            dep: { ...depModal.dep, contextXmlPath: picked },
+                          });
+                        }
+                      }}
+                    >
+                      {t.browse}
+                    </button>
+                  ) : null}
+                </div>
               </div>
             </div>
 

@@ -1,27 +1,33 @@
 id = "ruyimg.smart-tomcat-pro"
 name = "SmartTomcat Pro"
-version = "0.2.0"
+version = "0.3.0"
 description = "1:1 port of JetBrains SmartTomcat Pro for OpenIDEA: unlimited multi-deployments (Directory, Exploded, WAR, IntelliJ Artifact), Tomcat Server Manager with in-IDE Apache Tomcat download and managed tomcat-users.xml, Guided Trusted Localhost HTTPS (mkcert / Local Dev CA), JDK selection, Maven & Gradle integration, session preservation, multiple instances, Services tool window, and live Java Debug & HotSwap."
+description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat-pro"
 license = "Apache-2.0"
-change-notes = "0.2.0 — Native Run/Debug Configurations integration (API ^1.20): full custom SmartTomcat Pro form in Run | Edit Configurations via contributes.runConfigTypes, pre-launch spec materialization via prepareCommand, graceful DirectStop shutdown via stopCommand, and real-time validation gating via openidea.runConfig.setErrors."
+change-notes = "0.2.0 — Upgraded to OpenIDEA API 1.21: loopback custom-JDK Java Debug, IDE SDK/Artifact integration, Services/Run Console toolbars, native dialogs, Run Anything (tomcat-pro), Run/Debug Configurations sync, and native file pickers."
+change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat_pro.svg"
 icon-dark = "icons/tomcat_pro_dark.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:smart-tomcat-pro",
   "on-view:smart-tomcat-pro-config",
   "on-view:smart-tomcat-pro-services",
+  "on-view:server-manager",
+  "on-view:https-wizard",
   "on-command:*",
   "on-file:**/WEB-INF/web.xml",
   "on-file:**/pom.xml",
   "on-file:**/build.gradle",
   "on-file:**/build.gradle.kts",
+  "on-event:run-started",
   "on-event:run-exited",
   "on-event:settings-changed",
+  "on-event:project-closed",
   "on-startup-finished",
 ]
 
@@ -39,6 +45,17 @@ optional = [
   "net:127.0.0.1",
   "net:localhost",
 ]
+
+[capabilities.reasons]
+"project.read" = "Scan webapps, artifacts, and Maven/Gradle descriptors in the open project"
+"storage" = "Persist SmartTomcat Pro servers, managed users, and run configurations"
+"events" = "React to run-started, run-exited, project-closed, file changes, and settings changes"
+"process:java" = "Run the bundled SmartTomcat Pro launcher and Apache Tomcat / TomEE server JVMs"
+"build.read" = "Read OpenIDEA JDKs, project artifacts, and Maven/Gradle dependencies"
+"clipboard" = "Copy generated XML, classpath entries, and log lines"
+"editor.read" = "Detect the active module/webapp for editor context run/debug actions"
+"net:127.0.0.1" = "Send Tomcat SHUTDOWN signals and manage local HTTPS/TCP probes on loopback"
+"net:localhost" = "Probe Tomcat HTTP/HTTPS connectors on localhost"
 
 [[contributes.views]]
 id = "smart-tomcat-pro"
@@ -69,12 +86,32 @@ debugAdapter = "java-debug"
 terminal = false
 ownsWorkingDirectory = true
 ownsEnvironment = true
+ownsBeforeLaunch = true
 prepareCommand = "prepare-run-config"
 matchConfigPrefix = "cfg-"
 
+[[contributes.dialogs]]
+id = "server-manager"
+title = "Tomcat Servers"
+web = "web/index.html"
+width = 860
+height = 620
+
+[[contributes.dialogs]]
+id = "https-wizard"
+title = "Trusted Localhost HTTPS"
+web = "web/index.html"
+width = 760
+height = 580
+
+[[contributes.runAnything]]
+prefix = "tomcat-pro"
+title = "Run, debug, stop, or manage SmartTomcat Pro configurations"
+
 [[contributes.statusBar]]
 id = "smart-tomcat-pro-status"
-text = "SmartTomcat Pro"
+icon = "icons/tomcat_pro.svg"
+iconDark = "icons/tomcat_pro_dark.svg"
 tooltip = "SmartTomcat Pro Servers & Run Configurations"
 command = "open"
 align = "right"
@@ -211,6 +248,16 @@ id = "prepare-run-config"
 title = "SmartTomcat Pro: Prepare Run Configuration"
 category = "SmartTomcat Pro"
 
+[[contributes.commands]]
+id = "open-settings"
+title = "SmartTomcat Pro: Open Settings"
+category = "SmartTomcat Pro"
+
+[[contributes.commands]]
+id = "open-in-edit-configs"
+title = "SmartTomcat Pro: Edit in Run Configurations"
+category = "SmartTomcat Pro"
+
 # --- Menus ---
 
 [[contributes.menus]]
@@ -331,6 +378,21 @@ command = "refresh"
 menu = "viewItem.context"
 view = "smart-tomcat-pro-services"
 command = "open"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "open-browser"
+when = "runKind == 'plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config'"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "clean-cache"
+when = "runKind == 'plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config'"
+
+[[contributes.menus]]
+menu = "runConsole.toolbar"
+command = "toggle-console-highlight"
+when = "runKind == 'plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config'"
 
 # --- Keymaps ---
 

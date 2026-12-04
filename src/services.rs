@@ -281,6 +281,7 @@ pub fn render_service_details(
                 env_vars: cfg.env_vars.clone(),
                 pass_parent_envs: cfg.pass_parent_envs,
                 apply_env_in_child: false,
+                debug_child: false,
                 open_browser: cfg.open_browser,
                 app_url: build_app_url(cfg),
                 child_env_overrides: BTreeMap::new(),
@@ -416,15 +417,6 @@ pub fn build_status_bar(
     sessions: &[RunningSession],
     zh: bool,
 ) -> (StatusItem, Vec<StatusMenuEntry>) {
-    let text = match sessions.len() {
-        0 => "SmartTomcat Pro".to_owned(),
-        1 => {
-            let s = &sessions[0];
-            let port = if s.ssl_enabled { s.ssl_port } else { s.http_port };
-            format!("Tomcat Pro :{port}")
-        }
-        n => format!("Tomcat Pro ({n})"),
-    };
     let tooltip = if sessions.is_empty() {
         if zh {
             format!("SmartTomcat Pro · {} 个配置", configs.len())
@@ -432,15 +424,16 @@ pub fn build_status_bar(
             format!("SmartTomcat Pro · {} configuration(s)", configs.len())
         }
     } else {
-        sessions
+        let list = sessions
             .iter()
             .map(|s| format!("{} ({})", s.config_name, s.url))
             .collect::<Vec<_>>()
-            .join(" | ")
+            .join(" | ");
+        format!("SmartTomcat Pro · {list}")
     };
 
     let item = StatusItem {
-        text,
+        text: String::new(),
         tooltip: Some(tooltip),
         command: Some("open".to_owned()),
     };

@@ -91,6 +91,39 @@ public final class TomcatXmlUtil {
             String sslKeystoreAlias,
             int majorVersion,
             String uriEncoding) throws Exception {
+        return patchServerXml(
+                rawXml,
+                httpPort,
+                adminPort,
+                ajpEnabled,
+                ajpPort,
+                sslEnabled,
+                sslPort,
+                sslKeystorePath,
+                sslKeystorePass,
+                sslKeystoreType,
+                sslKeystoreAlias,
+                majorVersion,
+                uriEncoding,
+                false
+        );
+    }
+
+    public static String patchServerXml(
+            String rawXml,
+            int httpPort,
+            int adminPort,
+            boolean ajpEnabled,
+            int ajpPort,
+            boolean sslEnabled,
+            int sslPort,
+            String sslKeystorePath,
+            String sslKeystorePass,
+            String sslKeystoreType,
+            String sslKeystoreAlias,
+            int majorVersion,
+            String uriEncoding,
+            boolean stripDisabledConnectors) throws Exception {
         String cleaned = stripBom(rawXml);
         DocumentBuilder builder = newSafeDocumentBuilder();
         Document doc = builder.parse(new InputSource(new StringReader(cleaned)));
@@ -107,6 +140,7 @@ public final class TomcatXmlUtil {
         boolean patchedHttp = false;
         boolean patchedHttps = false;
         boolean patchedAjp = false;
+        List<Element> toRemove = new ArrayList<Element>();
         Element firstService = null;
         NodeList services = doc.getElementsByTagName("Service");
         if (services.getLength() > 0 && services.item(0) instanceof Element) {
@@ -136,17 +170,32 @@ public final class TomcatXmlUtil {
                     conn.setAttribute("redirectPort", String.valueOf(sslPort));
                 }
                 patchedHttp = true;
-            } else if (isAjp && ajpEnabled && ajpPort > 0 && !patchedAjp) {
-                conn.setAttribute("port", String.valueOf(ajpPort));
-                if (sslEnabled && sslPort > 0) {
-                    conn.setAttribute("redirectPort", String.valueOf(sslPort));
+            } else if (isAjp) {
+                if (ajpEnabled && ajpPort > 0 && !patchedAjp) {
+                    conn.setAttribute("port", String.valueOf(ajpPort));
+                    if (sslEnabled && sslPort > 0) {
+                        conn.setAttribute("redirectPort", String.valueOf(sslPort));
+                    }
+                    patchedAjp = true;
+                } else if (stripDisabledConnectors && !ajpEnabled) {
+                    toRemove.add(conn);
                 }
-                patchedAjp = true;
-            } else if (isSsl && sslEnabled && sslPort > 0 && !patchedHttps) {
-                conn.setAttribute("port", String.valueOf(sslPort));
-                conn.setAttribute("URIEncoding", encoding);
-                applyKeystoreToSslConnector(doc, conn, sslKeystorePath, ksPass, ksType, sslKeystoreAlias, majorVersion);
-                patchedHttps = true;
+            } else if (isSsl) {
+                if (sslEnabled && sslPort > 0 && !patchedHttps) {
+                    conn.setAttribute("port", String.valueOf(sslPort));
+                    conn.setAttribute("URIEncoding", encoding);
+                    applyKeystoreToSslConnector(doc, conn, sslKeystorePath, ksPass, ksType, sslKeystoreAlias, majorVersion);
+                    patchedHttps = true;
+                } else if (stripDisabledConnectors && !sslEnabled) {
+                    toRemove.add(conn);
+                }
+            }
+        }
+
+        for (Element dead : toRemove) {
+            Node parent = dead.getParentNode();
+            if (parent != null) {
+                parent.removeChild(dead);
             }
         }
 

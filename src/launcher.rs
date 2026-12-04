@@ -4,11 +4,11 @@ use crate::model::{
     RunningSession, SmartTomcatProConfig, TomcatReleaseEntry, TomcatServer, TomcatUser,
     parse_vm_options, sanitize_config_id, stable_hash_hex,
 };
-use openidea_plugin::host::Command;
+use openidea_plugin::host::{Command, ProcessOptions};
 use openidea_plugin::{Error, Project, host};
 
 pub static LAUNCHER_JAR: &[u8] = include_bytes!("../launcher/smart-tomcat-pro-launcher.jar");
-const LAUNCHER_JAR_NAME: &str = "smart-tomcat-pro-launcher-0.1.0.jar";
+const LAUNCHER_JAR_NAME: &str = "smart-tomcat-pro-launcher-0.2.0.jar";
 
 pub fn join_host_path(dir: &str, name: &str) -> String {
     let sep = if is_windows_path(dir) { '\\' } else { '/' };
@@ -56,6 +56,93 @@ pub fn default_tomcat_install_dir(plugin_dir: &str) -> String {
 
 pub fn default_https_ca_dir(plugin_dir: &str) -> String {
     join_host_path(plugin_dir, "https-ca")
+}
+
+pub fn is_path_inside_project(path: &str, project_root: &str) -> bool {
+    let norm_p = path.trim().replace('\\', "/").trim_end_matches('/').to_owned();
+    let norm_r = project_root
+        .trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_owned();
+    if norm_p.is_empty() || norm_r.is_empty() {
+        return false;
+    }
+    if norm_p == norm_r {
+        return true;
+    }
+    norm_p
+        .strip_prefix(&norm_r)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn detect_ide_jdks(project: &Project) -> Vec<JdkInfo> {
+    let mut out = Vec::new();
+    if let Ok(sdks) = project.sdks(Some("jdk")) {
+        for (idx, sdk) in sdks.into_iter().enumerate() {
+            let home = sdk
+                .home
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| sdk.path.trim());
+            if home.is_empty() {
+                continue;
+            }
+            let version = sdk.version.unwrap_or_default();
+            let major = parse_java_major_version(&version).unwrap_or(0);
+            let name = if sdk.name.trim().is_empty() {
+                if major > 0 {
+                    format!("JDK {major}")
+                } else {
+                    "Project JDK".to_owned()
+                }
+            } else {
+                sdk.name.trim().to_owned()
+            };
+            out.push(JdkInfo {
+                id: if sdk.active {
+                    "ide-project-default".to_owned()
+                } else {
+                    format!("ide-jdk-{idx}")
+                },
+                name,
+                home: home.to_owned(),
+                version,
+                major_version: major,
+                vendor: if sdk.source.trim().is_empty() {
+                    "OpenIDEA".to_owned()
+                } else {
+                    sdk.source
+                },
+            });
+        }
+    }
+    out
+}
+
+pub fn parse_java_major_version(raw: &str) -> Option<u32> {
+    for line in raw.lines() {
+        if let Some(q1) = line.find('"')
+            && let Some(q2) = line[q1 + 1..].find('"')
+        {
+            let ver = &line[q1 + 1..q1 + 1 + q2];
+            if let Some(m) = parse_version_prefix(ver) {
+                return Some(m);
+            }
+        }
+    }
+    parse_version_prefix(raw.trim())
+}
+
+fn parse_version_prefix(ver: &str) -> Option<u32> {
+    let cleaned = ver.trim_start_matches(['v', 'V']);
+    if let Some(rest) = cleaned.strip_prefix("1.") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u32>().ok().filter(|&n| n > 0);
+    }
+    let digits: String = cleaned.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok().filter(|&n| n > 0)
 }
 
 fn is_absolute_path(path: &str) -> bool {
@@ -127,6 +214,7 @@ pub fn build_java_boot_args(
     cfg: &SmartTomcatProConfig,
     catalina_base: &str,
     spec_path: &str,
+    add_opens: bool,
 ) -> Vec<String> {
     let cp_sep = if is_windows_path(launcher_jar) || is_windows_path(&server.tomcat_home) {
         ";"
@@ -140,14 +228,14 @@ pub fn build_java_boot_args(
     let temp_dir = join_host_path(catalina_base, "temp");
     let logging_props = join_host_path(&join_host_path(catalina_base, "conf"), "logging.properties");
 
-    let mut args = vec![
-        "-XX:+IgnoreUnrecognizedVMOptions".to_owned(),
-        "--add-opens=java.base/java.lang=ALL-UNNAMED".to_owned(),
-        "--add-opens=java.base/java.io=ALL-UNNAMED".to_owned(),
-        "--add-opens=java.base/java.util=ALL-UNNAMED".to_owned(),
-        "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED".to_owned(),
-        "--add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED".to_owned(),
-    ];
+    let mut args = vec!["-XX:+IgnoreUnrecognizedVMOptions".to_owned()];
+    if add_opens {
+        args.push("--add-opens=java.base/java.lang=ALL-UNNAMED".to_owned());
+        args.push("--add-opens=java.base/java.io=ALL-UNNAMED".to_owned());
+        args.push("--add-opens=java.base/java.util=ALL-UNNAMED".to_owned());
+        args.push("--add-opens=java.base/java.util.concurrent=ALL-UNNAMED".to_owned());
+        args.push("--add-opens=java.rmi/sun.rmi.transport=ALL-UNNAMED".to_owned());
+    }
 
     let mut vm_opts = parse_vm_options(&cfg.vm_options);
     if vm_opts.len() > 160 {
@@ -221,10 +309,50 @@ pub fn detect_servers(project: Option<&Project>) -> Result<Vec<ProbeResult>, Err
         .map_err(|e| Error::Failed(format!("Invalid detect JSON: {e}")))
 }
 
+fn run_launcher_action_captured(
+    action: &str,
+    extra_args: &[(&str, &str)],
+    project: Option<&Project>,
+    fallback_err: &str,
+    max_bytes: u32,
+) -> Result<String, Error> {
+    let (_, jar_path) = ensure_launcher_jar()?;
+    let mut cmd = Command::new("java")
+        .arg("-cp")
+        .arg(&jar_path)
+        .arg("io.openidea.smarttomcatpro.SmartTomcatProLauncher")
+        .arg("--action")
+        .arg(action);
+    for (k, v) in extra_args {
+        cmd = cmd.arg(k).arg(v);
+    }
+    let out = host::run_captured(
+        &cmd,
+        project,
+        None,
+        Some(ProcessOptions {
+            max_output_bytes: Some(max_bytes),
+            buffer_bytes: None,
+        }),
+    )?;
+    if out.status != Some(0) {
+        return Err(Error::Failed(non_empty_error(&out.stderr, &out.stdout, fallback_err)));
+    }
+    Ok(out.stdout.trim().to_owned())
+}
+
 pub fn detect_jdks(project: Option<&Project>) -> Result<Vec<JdkInfo>, Error> {
-    let raw = run_launcher_action("detect-jdks", &[], project, "Failed to detect JDKs")?;
-    serde_json::from_str::<Vec<JdkInfo>>(&raw)
-        .map_err(|e| Error::Failed(format!("Invalid JDK JSON: {e}")))
+    let mut merged = project.map(detect_ide_jdks).unwrap_or_default();
+    if let Ok(raw) = run_launcher_action("detect-jdks", &[], project, "Failed to detect JDKs")
+        && let Ok(list) = serde_json::from_str::<Vec<JdkInfo>>(&raw)
+    {
+        for item in list {
+            if !merged.iter().any(|existing| existing.home == item.home) {
+                merged.push(item);
+            }
+        }
+    }
+    Ok(merged)
 }
 
 pub fn read_tomcat_users(tomcat_home: &str, project: Option<&Project>) -> Result<Vec<TomcatUser>, Error> {
@@ -268,11 +396,12 @@ pub fn download_tomcat(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| default_tomcat_install_dir(&plugin_dir));
-    let raw = run_launcher_action(
+    let raw = run_launcher_action_captured(
         "download-tomcat",
         &[("--version", version), ("--install-dir", &eff_dir)],
         project,
         "Failed to download Apache Tomcat",
+        16 << 20,
     )?;
     serde_json::from_str::<DownloadTomcatResult>(&raw)
         .map_err(|e| Error::Failed(format!("Invalid download result JSON: {e}")))
@@ -375,11 +504,12 @@ pub fn materialize_config(spec: &LaunchSpec, project: Option<&Project>) -> Resul
 pub fn build_before_launch(spec: &LaunchSpec, project: Option<&Project>) -> Result<BuildResult, Error> {
     let (plugin_dir, _) = ensure_launcher_jar()?;
     let spec_path = write_launch_spec(&plugin_dir, spec)?;
-    let raw = run_launcher_action(
+    let raw = run_launcher_action_captured(
         "build",
         &[("--spec", &spec_path)],
         project,
         "Before-launch build failed",
+        32 << 20,
     )?;
     serde_json::from_str::<BuildResult>(&raw)
         .map_err(|e| Error::Failed(format!("Invalid build JSON: {e}")))
@@ -425,7 +555,13 @@ pub fn read_logs(
     if clear {
         args.push(("--clear", "true"));
     }
-    let raw = run_launcher_action("read-logs", &args, project, "Failed to read Tomcat logs")?;
+    let raw = run_launcher_action_captured(
+        "read-logs",
+        &args,
+        project,
+        "Failed to read Tomcat logs",
+        16 << 20,
+    )?;
     serde_json::from_str::<LogsResult>(&raw)
         .map_err(|e| Error::Failed(format!("Invalid logs JSON: {e}")))
 }

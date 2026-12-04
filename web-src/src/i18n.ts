@@ -2,6 +2,9 @@ export interface I18nStrings {
   appTitle: string;
   proBadge: string;
   refresh: string;
+  settings: string;
+  editInRunConfigs: string;
+  browseFile: string;
   tabs: {
     config: string;
     servers: string;
@@ -231,6 +234,9 @@ const EN: I18nStrings = {
   appTitle: "SmartTomcat Pro",
   proBadge: "PRO",
   refresh: "Refresh",
+  settings: "Settings...",
+  editInRunConfigs: "Edit in Run Configs",
+  browseFile: "Browse File...",
   tabs: {
     config: "Configurations",
     servers: "Tomcat Servers",
@@ -463,6 +469,9 @@ const ZH_CN: I18nStrings = {
   appTitle: "SmartTomcat Pro",
   proBadge: "PRO",
   refresh: "刷新",
+  settings: "插件设置...",
+  editInRunConfigs: "在运行配置中编辑",
+  browseFile: "浏览文件...",
   tabs: {
     config: "运行配置",
     servers: "Tomcat 服务器",

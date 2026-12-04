@@ -8,6 +8,7 @@ import {
 import { ConfigEditor } from "./components/ConfigEditor";
 import { DownloadTomcatModal } from "./components/DownloadTomcatModal";
 import { HttpsWizardModal } from "./components/HttpsWizardModal";
+import { ServersTab } from "./components/ServersTab";
 import { detectUiLocale, getMessages } from "./i18n";
 import { buildRunConfigPatch, hydrateConfigFromSnapshot } from "./runConfigCodec";
 import {
@@ -18,6 +19,7 @@ import {
   type LogsResult,
   type SmartTomcatProConfig,
   type TomcatReleaseEntry,
+  type TomcatUser,
   type UiSnapshot,
 } from "./types";
 
@@ -50,6 +52,10 @@ export function RunConfigFormApp() {
   const [logs, setLogs] = useState<LogsResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ kind: "error" | "info"; text: string } | null>(null);
+  const [serversModalOpen, setServersModalOpen] = useState(false);
+  const [selectedServerId, setSelectedServerId] = useState(
+    () => DEMO_SNAPSHOT.servers[0]?.id ?? "",
+  );
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
   const [httpsWizardCtx, setHttpsWizardCtx] = useState<{
     keystorePath: string;
@@ -230,6 +236,23 @@ export function RunConfigFormApp() {
     return res?.path ?? null;
   };
 
+  const handleBrowseFile = async (
+    title: string,
+    extensions: string[],
+    filterName: string,
+    relative: boolean,
+  ): Promise<string | null> => {
+    const res = await runRpc(() =>
+      bridge.rpc<{ path: string | null }>("browseFile", {
+        title,
+        extensions,
+        filterName,
+        relative,
+      }),
+    );
+    return res?.path ?? null;
+  };
+
   const handleListFilesInDir = async (
     dir: string,
     ext?: string,
@@ -240,11 +263,58 @@ export function RunConfigFormApp() {
     return res ?? { dir, entries: [] };
   };
 
-  const handleAddServer = async () => {
+  const handleAddServer = async (path?: string) => {
     const res = await runRpc(() =>
-      bridge.rpc<{ server: { id: string }; snapshot: UiSnapshot }>("addServer", {}),
+      bridge.rpc<{ server: { id: string }; snapshot: UiSnapshot }>(
+        "addServer",
+        path ? { path } : {},
+      ),
     );
-    if (res) applyUiSnapshot(res.snapshot, res.server.id);
+    if (res) {
+      setSelectedServerId(res.server.id);
+      applyUiSnapshot(res.snapshot, res.server.id);
+    }
+  };
+
+  const handleDetectServers = async () => {
+    const next = await runRpc(() => bridge.rpc<UiSnapshot>("detectServers"));
+    if (next) applyUiSnapshot(next);
+  };
+
+  const handleUpdateServerName = async (serverId: string, name: string) => {
+    const next = await runRpc(() =>
+      bridge.rpc<UiSnapshot>("updateServer", { serverId, name }),
+    );
+    if (next) applyUiSnapshot(next);
+  };
+
+  const handleSetDefaultServer = async (serverId: string) => {
+    const next = await runRpc(() =>
+      bridge.rpc<UiSnapshot>("setDefaultServer", { serverId }),
+    );
+    if (next) applyUiSnapshot(next);
+  };
+
+  const handleDeleteServer = async (serverId: string) => {
+    const next = await runRpc(() => bridge.rpc<UiSnapshot>("deleteServer", { serverId }));
+    if (next) {
+      setSelectedServerId((cur) =>
+        next.servers.some((s) => s.id === cur) ? cur : (next.servers[0]?.id ?? ""),
+      );
+      applyUiSnapshot(next);
+    }
+  };
+
+  const handleReloadUsers = async (serverId: string) => {
+    const next = await runRpc(() => bridge.rpc<UiSnapshot>("reloadServerUsers", { serverId }));
+    if (next) applyUiSnapshot(next);
+  };
+
+  const handleSaveManagedUsers = async (serverId: string, managedUsers: TomcatUser[]) => {
+    const next = await runRpc(() =>
+      bridge.rpc<UiSnapshot>("saveServerUsers", { serverId, managedUsers }),
+    );
+    if (next) applyUiSnapshot(next);
   };
 
   const handleDetectJdks = async () => {
@@ -252,12 +322,13 @@ export function RunConfigFormApp() {
     if (next) applyUiSnapshot(next);
   };
 
-  const handleConfigureServer = () => {
-    if (ui.servers.length === 0) {
-      setDownloadModalOpen(true);
-      return;
-    }
-    void runRpc(() => bridge.rpc("openServersPanel")).catch(() => undefined);
+  const handleConfigureServer = (srvId: string) => {
+    const targetId =
+      srvId && ui.servers.some((s) => s.id === srvId)
+        ? srvId
+        : (ui.servers.find((s) => s.isDefault)?.id ?? ui.servers[0]?.id ?? "");
+    setSelectedServerId(targetId);
+    setServersModalOpen(true);
   };
 
   const handleListTomcatVersions = async (): Promise<TomcatReleaseEntry[]> => {
@@ -365,6 +436,7 @@ export function RunConfigFormApp() {
           onBuildBeforeLaunch={noopAsync}
           onOpenBrowser={noopAsync}
           onBrowseDir={handleBrowseDir}
+          onBrowseFile={handleBrowseFile}
           onListFilesInDir={handleListFilesInDir}
           onAddServerByBrowse={handleAddServer}
           onDetectJdks={handleDetectJdks}
@@ -383,6 +455,47 @@ export function RunConfigFormApp() {
           onCopyText={handleCopyText}
         />
       </main>
+
+      {serversModalOpen ? (
+        <div className="modal-backdrop">
+          <div className="modal-card modal-card-wide">
+            <div className="modal-header">
+              <span>{t.tabs.servers}</span>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => setServersModalOpen(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <ServersTab
+              t={t}
+              servers={ui.servers}
+              selectedServerId={selectedServerId}
+              onSelectServer={setSelectedServerId}
+              busy={busy}
+              onDetectServers={handleDetectServers}
+              onAddServer={handleAddServer}
+              onOpenDownloadModal={() => setDownloadModalOpen(true)}
+              onUpdateServerName={handleUpdateServerName}
+              onSetDefault={handleSetDefaultServer}
+              onDeleteServer={handleDeleteServer}
+              onReloadUsers={handleReloadUsers}
+              onSaveManagedUsers={handleSaveManagedUsers}
+            />
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => setServersModalOpen(false)}
+              >
+                {t.deploymentsSection.apply}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {downloadModalOpen ? (
         <DownloadTomcatModal

@@ -34,7 +34,9 @@ public final class SmartTomcatProLauncherTest {
         testHttpsLocalCaGeneration();
         testCleanSafetyGuard();
         testCatalinaHomeProtectionAndCopyAliasGuard();
+        testStripsDisabledAjpAndSslConnectors();
         testTcpShutdownAndPortRelease();
+        testBuildChildTomcatCommandDebugChild();
         System.out.println("All SmartTomcatProLauncherTest assertions passed.");
     }
 
@@ -434,6 +436,29 @@ public final class SmartTomcatProLauncherTest {
         }
     }
 
+    private static void testStripsDisabledAjpAndSslConnectors() throws Exception {
+        String xml = "<Server port=\"8005\" shutdown=\"SHUTDOWN\">"
+                + "<Service name=\"Catalina\">"
+                + "<Connector port=\"8080\" protocol=\"HTTP/1.1\"/>"
+                + "<Connector port=\"8009\" protocol=\"AJP/1.3\"/>"
+                + "<Connector port=\"8443\" protocol=\"org.apache.coyote.http11.Http11NioProtocol\" SSLEnabled=\"true\" scheme=\"https\" secure=\"true\"/>"
+                + "<Engine name=\"Catalina\" defaultHost=\"localhost\"/>"
+                + "</Service></Server>";
+
+        String stripped = TomcatXmlUtil.patchServerXml(
+                xml, 9080, 9005, false, 8009, false, 8443, "", "", "PKCS12", "", 10, "UTF-8", true
+        );
+        assertTrue(stripped.contains("port=\"9080\""));
+        assertTrue(!stripped.contains("AJP/1.3"));
+        assertTrue(!stripped.contains("SSLEnabled=\"true\""));
+
+        String kept = TomcatXmlUtil.patchServerXml(
+                xml, 9080, 9005, false, 8009, false, 8443, "", "", "PKCS12", "", 10, "UTF-8", false
+        );
+        assertTrue(kept.contains("AJP/1.3"));
+        assertTrue(kept.contains("SSLEnabled=\"true\""));
+    }
+
     private static void testTcpShutdownAndPortRelease() throws Exception {
         final ServerSocket server = new ServerSocket(0);
         final int port = server.getLocalPort();
@@ -458,6 +483,34 @@ public final class SmartTomcatProLauncherTest {
         acceptThread.join(2000L);
         assertEq("SHUTDOWN", received.toString());
         assertTrue(SmartTomcatProLauncher.waitForPortRelease("127.0.0.1", port, 2000L));
+    }
+
+    private static void testBuildChildTomcatCommandDebugChild() throws Exception {
+        File tmp = Files.createTempDirectory("stp-child-debug-test").toFile();
+        try {
+            SmartTomcatProLauncher.PreparedConfig prep = new SmartTomcatProLauncher.PreparedConfig();
+            prep.tomcatHome = new File(tmp, "tomcat");
+            prep.catalinaBase = new File(tmp, "base");
+            Map<String, Object> spec = new LinkedHashMap<String, Object>();
+            spec.put("debugChild", Boolean.TRUE);
+            List<String> dbgCmd = SmartTomcatProLauncher.buildChildTomcatCommand(spec, prep, "");
+            boolean hasJdwp = false;
+            for (String arg : dbgCmd) {
+                if (arg.startsWith("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=")) {
+                    hasJdwp = true;
+                    break;
+                }
+            }
+            assertTrue(hasJdwp);
+
+            spec.put("debugChild", Boolean.FALSE);
+            List<String> runCmd = SmartTomcatProLauncher.buildChildTomcatCommand(spec, prep, "");
+            for (String arg : runCmd) {
+                assertTrue(!arg.startsWith("-agentlib:jdwp="));
+            }
+        } finally {
+            FileUtil.deleteRecursively(tmp);
+        }
     }
 
     private static void assertTrue(boolean cond) {
