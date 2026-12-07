@@ -1,6 +1,6 @@
 [package]
 name = "openidea-smart-tomcat-pro"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "SmartTomcat Pro for OpenIDEA: 1:1 port of JetBrains SmartTomcat Pro with multi-deployment support (Directory, Exploded, WAR, Artifact), Maven/Gradle integration, Tomcat Server Manager with Download Tomcat & Managed Tomcat Users, Guided Trusted Localhost HTTPS, JDK selection, multiple instances, session preservation, and live Java Debug & HotSwap."
 license = "Apache-2.0"
@@ -13,7 +13,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", rev = "9ad7f91c046eb2243f5bb748ec38f6bea9429a7c" }
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.58" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

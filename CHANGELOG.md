@@ -1,3 +1,8 @@
+## 0.3.1 (OpenIDEA v0.1.58 / API 1.21)
+
+- Built against OpenIDEA `v0.1.58` (`engines.openidea = "^1.21"`).
+- Added clickable local HTTP/HTTPS console links (`host::set_console_links` -> `open-browser`) and live running session stripe badge (`host::set_view_badge` on `smart-tomcat-pro`).
+
 ## 0.3.0 (OpenIDEA API 1.21)
 
 - Upgraded manifest and SDK to OpenIDEA API 1.21 (`engines.openidea = "^1.21"`).

@@ -1,3 +1,8 @@
+## 0.3.1（适配 OpenIDEA v0.1.58 / API 1.21）
+
+- 基于 OpenIDEA `v0.1.58`（`engines.openidea = "^1.21"`）构建。
+- 新增运行/调试控制台本地访问 URL 可点击跳转（`host::set_console_links` -> `open-browser`）与运行中实例数量角标（`host::set_view_badge`）。
+
 ## 0.3.0（适配 OpenIDEA API 1.21）
 
 - 升级插件清单与 SDK 至 OpenIDEA API 1.21（`engines.openidea = "^1.21"`）。

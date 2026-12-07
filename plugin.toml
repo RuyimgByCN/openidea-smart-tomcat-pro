@@ -1,12 +1,12 @@
 id = "ruyimg.smart-tomcat-pro"
 name = "SmartTomcat Pro"
-version = "0.3.0"
+version = "0.3.1"
 description = "1:1 port of JetBrains SmartTomcat Pro for OpenIDEA: unlimited multi-deployments (Directory, Exploded, WAR, IntelliJ Artifact), Tomcat Server Manager with in-IDE Apache Tomcat download and managed tomcat-users.xml, Guided Trusted Localhost HTTPS (mkcert / Local Dev CA), JDK selection, Maven & Gradle integration, session preservation, multiple instances, Services tool window, and live Java Debug & HotSwap."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat-pro"
 license = "Apache-2.0"
-change-notes = "0.2.0 — Upgraded to OpenIDEA API 1.21: loopback custom-JDK Java Debug, IDE SDK/Artifact integration, Services/Run Console toolbars, native dialogs, Run Anything (tomcat-pro), Run/Debug Configurations sync, and native file pickers."
+change-notes = "0.3.1 — Built for OpenIDEA v0.1.58 (API 1.21): adds clickable localhost/loopback console links (`host::set_console_links`) and live running-session stripe badge (`host::set_view_badge`), alongside custom-JDK debugChild, IDE SDK/Artifact integration, Services/Run Console toolbars, native dialogs, and Run Anything (tomcat-pro)."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat_pro.svg"
