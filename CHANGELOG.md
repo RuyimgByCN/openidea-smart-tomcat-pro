@@ -1,3 +1,9 @@
+## 0.3.2 (OpenIDEA v0.1.60 / API 1.23)
+
+- Built against OpenIDEA `v0.1.60` (`engines.openidea = "^1.23"`).
+- Subscribed to `build-synced` (skipping failed syncs) and session-scoped `java-classes-redefined` HotSwap class-reload events.
+- Marked internal `prepare-run-config` with `hidden = true` and restored brand `--accent` alongside `#9865` primary button/control tokens.
+
 ## 0.3.1 (OpenIDEA v0.1.58 / API 1.21)
 
 - Built against OpenIDEA `v0.1.58` (`engines.openidea = "^1.21"`).

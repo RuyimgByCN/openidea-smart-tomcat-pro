@@ -1,3 +1,9 @@
+## 0.3.2（适配 OpenIDEA v0.1.60 / API 1.23）
+
+- 基于 OpenIDEA `v0.1.60`（`engines.openidea = "^1.23"`）构建。
+- 订阅 `build-synced`（失败同步跳过刷新）与按运行会话过滤的 `java-classes-redefined` 热替换事件。
+- 将内部命令 `prepare-run-config` 标记为 `hidden = true`，恢复品牌 `--accent` 色彩并适配 `#9865` 主按钮与控件令牌。
+
 ## 0.3.1（适配 OpenIDEA v0.1.58 / API 1.21）
 
 - 基于 OpenIDEA `v0.1.58`（`engines.openidea = "^1.21"`）构建。

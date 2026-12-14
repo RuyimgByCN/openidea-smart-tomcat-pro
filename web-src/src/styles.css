@@ -1,13 +1,25 @@
 :root {
   --bg: var(--openidea-bg, #ffffff);
   --bg-elevated: var(--openidea-bg-elevated, #f6f7f9);
-  --bg-input: var(--openidea-bg-input, #ffffff);
+  --bg-input: var(--openidea-bg-field, var(--openidea-bg-input, #ffffff));
+  --bg-button: var(--openidea-bg-button, var(--openidea-bg, #ffffff));
+  --border-button: var(--openidea-border-button, var(--openidea-border, #dcdfe4));
   --fg: var(--openidea-fg, #1e2024);
   --fg-muted: var(--openidea-fg-muted, #656d76);
+  --fg-faint: var(--openidea-fg-faint, var(--openidea-fg-muted, #656d76));
   --border: var(--openidea-border, #dcdfe4);
-  --accent: #d98218;
+  --accent: var(--openidea-accent, #d98218);
   --accent-hover: #b86c11;
   --accent-fg: #ffffff;
+  --btn-primary-bg: var(--openidea-bg-button-primary, var(--accent));
+  --btn-primary-hover: var(--openidea-bg-button-primary-hover, var(--accent-hover));
+  --btn-primary-fg: var(--openidea-fg-button-primary, var(--accent-fg));
+  --h-field: var(--openidea-h-field, 28px);
+  --h-button: var(--openidea-h-button, 28px);
+  --h-control: var(--openidea-h-control, 24px);
+  --list-row-height: var(--openidea-list-row-height, 24px);
+  --radius-control: var(--openidea-radius-control, 5px);
+  --radius-toolbar-button: var(--openidea-radius-toolbar-button, 4px);
   --pro: #2563eb;
   --pro-bg: rgba(37, 99, 235, 0.12);
   --ok: #1a7f37;
@@ -25,13 +37,19 @@
 :root[data-theme="dark"] {
   --bg: var(--openidea-bg, #1e1f22);
   --bg-elevated: var(--openidea-bg-elevated, #26282e);
-  --bg-input: var(--openidea-bg-input, #1b1c1f);
+  --bg-input: var(--openidea-bg-field, var(--openidea-bg-input, #1b1c1f));
+  --bg-button: var(--openidea-bg-button, var(--openidea-bg, #1e1f22));
+  --border-button: var(--openidea-border-button, var(--openidea-border, #393b40));
   --fg: var(--openidea-fg, #dfe1e5);
   --fg-muted: var(--openidea-fg-muted, #9aa0a6);
+  --fg-faint: var(--openidea-fg-faint, var(--openidea-fg-muted, #9aa0a6));
   --border: var(--openidea-border, #393b40);
-  --accent: #e89a2e;
+  --accent: var(--openidea-accent, #e89a2e);
   --accent-hover: #f0ab4a;
   --accent-fg: #1b1c1f;
+  --btn-primary-bg: var(--openidea-bg-button-primary, var(--accent));
+  --btn-primary-hover: var(--openidea-bg-button-primary-hover, var(--accent-hover));
+  --btn-primary-fg: var(--openidea-fg-button-primary, var(--accent-fg));
   --pro: #60a5fa;
   --pro-bg: rgba(96, 165, 250, 0.16);
   --ok: #57ab5a;
@@ -301,11 +319,12 @@ body,
 }
 
 .btn {
-  border: 1px solid var(--border);
-  background: var(--bg);
+  border: 1px solid var(--border-button);
+  background: var(--bg-button);
   color: var(--fg);
-  border-radius: 5px;
-  padding: 5px 10px;
+  min-height: var(--h-button);
+  border-radius: var(--radius-control);
+  padding: 4px 10px;
   font-size: 12px;
   font-weight: 500;
   cursor: pointer;
@@ -326,13 +345,13 @@ body,
 }
 
 .btn.primary {
-  background: var(--accent);
-  color: var(--accent-fg);
-  border-color: var(--accent);
+  background: var(--btn-primary-bg);
+  color: var(--btn-primary-fg);
+  border-color: var(--btn-primary-bg);
 }
 
 .btn.primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--btn-primary-hover);
 }
 
 .btn.ok {
@@ -446,8 +465,9 @@ textarea {
   background: var(--bg-input);
   color: var(--fg);
   border: 1px solid var(--border);
-  border-radius: 5px;
-  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  min-height: var(--h-field);
+  padding: 4px 8px;
   font-size: 12px;
   font-family: inherit;
 }

@@ -1445,8 +1445,19 @@ impl SmartTomcatProPlugin {
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("SmartTomcat Pro configuration {config_id} not found")))?;
 
-        validate_config(&cfg).map_err(Error::Invalid)?;
-        self.validate_catalina_base_not_home(&cfg).map_err(Error::Invalid)?;
+        let validate_preflight = || -> Result<(), Error> {
+            validate_config(&cfg).map_err(Error::Invalid)?;
+            self.validate_catalina_base_not_home(&cfg).map_err(Error::Invalid)?;
+            Ok(())
+        };
+        if let Err(err) = validate_preflight() {
+            let _ = host::message(
+                NotificationLevel::Error,
+                if is_zh() { "SmartTomcat Pro 配置无效" } else { "Invalid SmartTomcat Pro Configuration" },
+                &err.to_string(),
+            );
+            return Err(err);
+        }
 
         if !cfg.allow_multiple_instances
             && self.sessions.iter().any(|s| s.config_id == cfg.id)
@@ -1457,7 +1468,17 @@ impl SmartTomcatProPlugin {
         let (plugin_dir, launcher_jar) = ensure_launcher_jar()?;
         let apply_env_in_child = !debug && (!cfg.env_vars.is_empty() || !cfg.pass_parent_envs);
         let (server, catalina_base, spec) =
-            self.prepare_spec_for_config(&cfg, project.as_ref(), &root, apply_env_in_child)?;
+            match self.prepare_spec_for_config(&cfg, project.as_ref(), &root, apply_env_in_child) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = host::message(
+                        NotificationLevel::Error,
+                        if is_zh() { "SmartTomcat Pro 启动检查失败" } else { "SmartTomcat Pro Preflight Failed" },
+                        &err.to_string(),
+                    );
+                    return Err(err);
+                }
+            };
         let spec_path = write_launch_spec(&plugin_dir, &spec)?;
         let add_opens = self.host_java_is_9_or_newer(project.as_ref());
         let boot_args = build_java_boot_args(
@@ -2347,6 +2368,8 @@ impl Plugin for SmartTomcatProPlugin {
         if ctx.has("events") {
             let _ = host::subscribe(EventKind::RunStarted);
             let _ = host::subscribe(EventKind::RunExited);
+            let _ = host::subscribe(EventKind::BuildSynced);
+            let _ = host::subscribe(EventKind::JavaClassesRedefined);
             let _ = host::subscribe(EventKind::SettingsChanged);
             let _ = host::subscribe(EventKind::ProjectClosed);
             let _ = host::subscribe_paths_with_options(
@@ -2653,6 +2676,44 @@ impl Plugin for SmartTomcatProPlugin {
                     self.sessions.retain(|s| s.project_root != *closed_root);
                     if self.sessions.len() != before {
                         sessions_dirty = true;
+                    }
+                }
+                Event::Other { kind, data } if kind == "build-synced" => {
+                    let sync_failed = serde_json::from_str::<Value>(data)
+                        .ok()
+                        .and_then(|v| v.get("ok").and_then(Value::as_bool))
+                        == Some(false);
+                    if !sync_failed {
+                        files_dirty = true;
+                    }
+                }
+                Event::Other { kind, data } if kind == "java-classes-redefined" => {
+                    if !self.sessions.is_empty()
+                        && let Ok(val) = serde_json::from_str::<Value>(data)
+                    {
+                        let event_session = val.get("session").and_then(Value::as_str).filter(|s| !s.is_empty());
+                        let matches_tomcat = match event_session {
+                            Some(sid) => self.sessions.iter().any(|s| s.operation_id == sid),
+                            None => self.sessions.iter().any(|s| s.debug),
+                        };
+                        if matches_tomcat {
+                            if let Some(err) = val.get("error").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                host::notify(
+                                    NotificationLevel::Warning,
+                                    "SmartTomcat Pro HotSwap",
+                                    err,
+                                );
+                            } else if let Some(classes) = val.get("classes").and_then(Value::as_array)
+                                && !classes.is_empty()
+                            {
+                                host::notify(
+                                    NotificationLevel::Info,
+                                    "SmartTomcat Pro HotSwap",
+                                    &format!("Redefined {} class(es) in running JVM", classes.len()),
+                                );
+                            }
+                            sessions_dirty = true;
+                        }
                     }
                 }
                 Event::Other { kind, .. } if kind == "settings-changed" => {
@@ -3604,5 +3665,38 @@ mod tests {
             )
             .unwrap();
         assert_eq!(opened.as_deref(), Some("https://localhost:8443/app"));
+    }
+
+    #[test]
+    fn api_123_build_synced_redefined_and_preflight_validation() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        let mut plugin = SmartTomcatProPlugin::default();
+        plugin.activate(&mock.context("ruyimg.smart-tomcat-pro")).unwrap();
+        assert!(mock.subscriptions().contains(&EventKind::BuildSynced));
+        assert!(mock.subscriptions().contains(&EventKind::JavaClassesRedefined));
+
+        let mut cfg = plugin.create_default_config_for_root("/tmp/bad-pro", None);
+        cfg.id = "bad-port-pro".into();
+        cfg.name = "BadPortPro".into();
+        cfg.http_port = 0;
+        plugin.configs.push(cfg);
+        let err = plugin.launch_config("bad-port-pro", false, &mock.invocation());
+        assert!(matches!(err, Err(Error::Invalid(_))));
+
+        plugin.handle_events(
+            &[
+                Event::Other { kind: "build-synced".into(), data: "{}".into() },
+                Event::Other {
+                    kind: "java-classes-redefined".into(),
+                    data: r#"{"classes":["com.example.ProServlet"]}"#.into(),
+                },
+            ],
+            &mock.invocation(),
+        );
     }
 }
