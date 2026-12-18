@@ -154,16 +154,22 @@ impl SmartTomcatProPlugin {
         }
     }
 
+    fn notify_run_configs_changed(project: Option<&Project>) {
+        let _ = host::refresh_run_configurations(project);
+    }
+
     fn persist_servers(&self) {
         if let Ok(raw) = serde_json::to_string(&self.servers) {
             let _ = host::storage::set(STORAGE_SERVERS_KEY, &raw);
         }
+        Self::notify_run_configs_changed(None);
     }
 
     fn persist_configs(&self) {
         if let Ok(raw) = serde_json::to_string(&self.configs) {
             let _ = host::storage::set(STORAGE_CONFIGS_KEY, &raw);
         }
+        Self::notify_run_configs_changed(None);
     }
 
     fn persist_console_override(&self) {
@@ -2602,6 +2608,7 @@ impl Plugin for SmartTomcatProPlugin {
         let mut settings_dirty = false;
         let mut files_dirty = false;
         let mut sessions_dirty = false;
+        let mut build_synced_ok = false;
 
         for event in events {
             if let Some(started) = event.run_started() {
@@ -2685,6 +2692,7 @@ impl Plugin for SmartTomcatProPlugin {
                         == Some(false);
                     if !sync_failed {
                         files_dirty = true;
+                        build_synced_ok = true;
                     }
                 }
                 Event::Other { kind, data } if kind == "java-classes-redefined" => {
@@ -2731,6 +2739,10 @@ impl Plugin for SmartTomcatProPlugin {
         }
         if files_dirty {
             let _ = self.ensure_scanned(Some(ctx), true);
+        }
+        if build_synced_ok {
+            let proj = self.resolve_project(Some(ctx));
+            Self::notify_run_configs_changed(proj.as_ref());
         }
         if settings_dirty || files_dirty || sessions_dirty {
             let root = self
@@ -3697,6 +3709,39 @@ mod tests {
                 },
             ],
             &mock.invocation(),
+        );
+    }
+
+    #[test]
+    fn api_124_refreshes_dynamic_run_configurations_on_persist_and_build_sync() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/smart-tomcat-pro-demo"));
+        let mut plugin = SmartTomcatProPlugin::default();
+        plugin.activate(&mock.context("ruyimg.smart-tomcat-pro")).unwrap();
+        assert!(mock.refreshed_run_configurations().is_empty());
+
+        plugin.persist_servers();
+        plugin.persist_configs();
+        assert_eq!(mock.refreshed_run_configurations().len(), 2);
+
+        plugin.handle_events(
+            &[Event::Other { kind: "build-synced".into(), data: r#"{"ok":false}"#.into() }],
+            &mock.invocation(),
+        );
+        assert_eq!(mock.refreshed_run_configurations().len(), 2);
+
+        plugin.handle_events(
+            &[Event::Other { kind: "build-synced".into(), data: r#"{"ok":true}"#.into() }],
+            &mock.invocation(),
+        );
+        assert_eq!(
+            mock.refreshed_run_configurations(),
+            vec![None, None, Some("/tmp/smart-tomcat-pro-demo".to_owned())]
         );
     }
 }

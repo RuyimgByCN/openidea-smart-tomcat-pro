@@ -11,7 +11,7 @@ change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat_pro.svg"
 icon-dark = "icons/tomcat_pro_dark.svg"
-engines.openidea = "^1.23"
+engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = [
   "on-view:smart-tomcat-pro",
@@ -385,17 +385,17 @@ command = "open"
 [[contributes.menus]]
 menu = "runConsole.toolbar"
 command = "open-browser"
-when = "runKind == 'plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config'"
+when = "runConfigKind == plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config || runConfigId == plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-runner"
 
 [[contributes.menus]]
 menu = "runConsole.toolbar"
 command = "clean-cache"
-when = "runKind == 'plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config'"
+when = "runConfigKind == plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config || runConfigId == plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-runner"
 
 [[contributes.menus]]
 menu = "runConsole.toolbar"
 command = "toggle-console-highlight"
-when = "runKind == 'plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config'"
+when = "runConfigKind == plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config || runConfigId == plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-runner"
 
 # --- Keymaps ---
 
