@@ -7,7 +7,7 @@ pub mod services;
 pub mod xml_gen;
 
 use crate::console_rules::smart_tomcat_console_rules;
-use crate::gutter::compute_gutter_actions;
+use crate::gutter::{ActiveGutterSession, compute_gutter_actions_with_state};
 use crate::launcher::{
     build_before_launch, build_java_boot_args, clean_cache, default_tomcat_install_dir,
     detect_ide_jdks, detect_jdks, detect_servers, download_tomcat, effective_catalina_base,
@@ -1610,6 +1610,57 @@ impl SmartTomcatProPlugin {
         Ok(Some(self.servers.len().to_string()))
     }
 
+    fn parse_gutter_arg(arg: Option<&str>) -> (Option<String>, Option<u32>) {
+        let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
+            return (None, None);
+        };
+        if raw.starts_with('{')
+            && let Ok(v) = serde_json::from_str::<Value>(raw)
+        {
+            let path = v
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let line = v.get("line").and_then(Value::as_u64).map(|l| l as u32);
+            return (path, line);
+        }
+        (Some(raw.to_owned()), None)
+    }
+
+    fn active_gutter_session_for_path(&self, doc_path: &str) -> Option<ActiveGutterSession> {
+        if self.sessions.is_empty() {
+            return None;
+        }
+        let norm_doc = doc_path.replace('\\', "/");
+        for sess in &self.sessions {
+            let root = sess.project_root.replace('\\', "/");
+            if !root.is_empty() && !norm_doc.starts_with(&root) {
+                continue;
+            }
+            if let Some(scan) = self.scans.get(&sess.project_root)
+                && let Some(art) = find_artifact_for_path(scan, doc_path)
+            {
+                if self.configs.iter().any(|c| {
+                    c.id == sess.config_id
+                        && c.deployments.iter().any(|d| d.source_path == art.source_path)
+                }) {
+                    return Some(ActiveGutterSession {
+                        config_id: sess.config_id.clone(),
+                        config_name: sess.config_name.clone(),
+                    });
+                }
+            } else {
+                return Some(ActiveGutterSession {
+                    config_id: sess.config_id.clone(),
+                    config_name: sess.config_name.clone(),
+                });
+            }
+        }
+        None
+    }
+
     fn cmd_quick_here(
         &mut self,
         ctx: &Invocation<'_>,
@@ -1619,10 +1670,8 @@ impl SmartTomcatProPlugin {
         let root = self
             .ensure_scanned(Some(ctx), true)
             .unwrap_or_else(|| self.current_project_root());
-        let hint_path = arg
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+        let (parsed_path, parsed_line) = Self::parse_gutter_arg(arg);
+        let hint_path = parsed_path
             .or_else(|| ctx.selected_paths().into_iter().next())
             .or_else(|| ctx.editor().map(|e| e.path()));
 
@@ -1631,24 +1680,74 @@ impl SmartTomcatProPlugin {
             .as_deref()
             .and_then(|p| find_artifact_for_path(&scan, p));
 
-        let existing_id = if let Some(art) = &target_art {
+        let mut matching: Vec<SmartTomcatProConfig> = if let Some(art) = &target_art {
             self.configs
                 .iter()
-                .find(|c| {
+                .filter(|c| {
                     c.project_root == root
                         && c.deployments.iter().any(|d| d.source_path == art.source_path)
                 })
-                .map(|c| c.id.clone())
+                .cloned()
+                .collect()
         } else {
-            self.configs
-                .iter()
-                .find(|c| c.project_root == root)
-                .map(|c| c.id.clone())
+            Vec::new()
         };
+        if matching.is_empty() {
+            matching = self
+                .configs
+                .iter()
+                .filter(|c| c.project_root == root)
+                .cloned()
+                .collect();
+        }
 
-        let cfg_id = match existing_id {
-            Some(id) => id,
-            None => self.create_default_config_for_root(&root, hint_path.as_deref()).id,
+        let cfg_id = if matching.len() > 1 && launch_mode.is_some() {
+            let zh = is_zh();
+            let debug = launch_mode == Some(true);
+            let title = if debug {
+                if zh { "选择要调试的 SmartTomcat Pro 配置" } else { "Debug SmartTomcat Pro Configuration" }
+            } else if zh {
+                "选择要运行的 SmartTomcat Pro 配置"
+            } else {
+                "Run SmartTomcat Pro Configuration"
+            };
+            let items: Vec<PickItem> = matching
+                .iter()
+                .map(|c| {
+                    let port = if c.ssl_enabled { c.ssl_port } else { c.http_port };
+                    let running = self.sessions.iter().any(|s| s.config_id == c.id);
+                    let desc = if running {
+                        format!(":{port}{} [running]", c.primary_context_path())
+                    } else {
+                        format!(":{port}{}", c.primary_context_path())
+                    };
+                    PickItem::new(&c.id, &c.name).description(&desc)
+                })
+                .collect();
+            let pick_path = hint_path.clone().or_else(|| ctx.editor().map(|e| e.path()));
+            let pick_line = parsed_line.unwrap_or_else(|| {
+                ctx.editor()
+                    .and_then(|e| e.selections().ok())
+                    .and_then(|s| s.into_iter().next())
+                    .map(|r| r.start.line)
+                    .unwrap_or(0)
+            });
+            let chosen = if let Some(ref p) = pick_path {
+                match host::pick_at(title, p, pick_line, &items) {
+                    Ok(v) => v,
+                    Err(_) => host::pick(title, &items)?,
+                }
+            } else {
+                host::pick(title, &items)?
+            };
+            let Some(id) = chosen else {
+                return Ok(None);
+            };
+            id
+        } else if let Some(first) = matching.first() {
+            first.id.clone()
+        } else {
+            self.create_default_config_for_root(&root, hint_path.as_deref()).id
         };
 
         match launch_mode {
@@ -3000,7 +3099,8 @@ impl Details for SmartTomcatProPlugin {
 
 impl LanguageFeatures for SmartTomcatProPlugin {
     fn gutter_actions(&mut self, doc: &LangDoc) -> Vec<GutterAction> {
-        compute_gutter_actions(doc, is_zh())
+        let active = self.active_gutter_session_for_path(&doc.path);
+        compute_gutter_actions_with_state(doc, is_zh(), active.as_ref())
     }
 }
 
@@ -3743,5 +3843,72 @@ mod tests {
             mock.refreshed_run_configurations(),
             vec![None, None, Some("/tmp/smart-tomcat-pro-demo".to_owned())]
         );
+    }
+
+    #[test]
+    fn api_124_gutter_live_session_pick_at_and_project_generator() {
+        let manifest = include_str!("../plugin.toml");
+        let gen_toml = include_str!("../generators/smart-tomcat-pro-webapp.toml");
+        assert!(manifest.contains("path = \"generators/smart-tomcat-pro-webapp.toml\""));
+        assert!(gen_toml.contains("id = \"smart-tomcat-pro-webapp\""));
+        assert!(gen_toml.contains("icon = \"icons/tomcat_pro.svg\""));
+
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/stp-gutter"));
+        let web_xml = "/tmp/stp-gutter/src/main/webapp/WEB-INF/web.xml";
+        let web_xml_src = "<web-app version=\"6.0\">\n</web-app>\n";
+        mock.add_file(web_xml, web_xml_src);
+        mock.open_editor(web_xml, "xml", web_xml_src, &[(0, 0, 0, 0)]);
+
+        let mut plugin = SmartTomcatProPlugin::default();
+        plugin.activate(&mock.context("ruyimg.smart-tomcat-pro")).unwrap();
+
+        let mut cfg1 = plugin.create_default_config_for_root("/tmp/stp-gutter", Some(web_xml));
+        cfg1.id = "cfg-1".into();
+        cfg1.name = "Pro 8080".into();
+        cfg1.http_port = 8080;
+        let mut cfg2 = cfg1.clone();
+        cfg2.id = "cfg-2".into();
+        cfg2.name = "Pro 9090".into();
+        cfg2.http_port = 9090;
+        plugin.configs = vec![cfg1.clone(), cfg2.clone()];
+
+        plugin.sessions.push(RunningSession {
+            operation_id: "op-pro-1".into(),
+            config_id: "cfg-1".into(),
+            config_name: "Pro 8080".into(),
+            instance_index: 1,
+            project_root: "/tmp/stp-gutter".into(),
+            http_port: 8080,
+            admin_port: 8005,
+            ssl_enabled: false,
+            ssl_port: 8443,
+            context_path: "/".into(),
+            urls: vec!["http://localhost:8080/".into()],
+            debug: false,
+            url: "http://localhost:8080/".into(),
+        });
+
+        let gutter = plugin.gutter_actions(&LangDoc {
+            path: web_xml.into(),
+            language: "xml".into(),
+            version: 1,
+            text: web_xml_src.into(),
+        });
+        assert!(gutter.iter().any(|a| a.command == "restart-config" && a.argument.as_deref() == Some("cfg-1")));
+        assert!(gutter.iter().any(|a| a.command == "stop-config" && a.argument.as_deref() == Some("cfg-1")));
+
+        mock.answer_next_prompt(None);
+        let arg = gutter.iter().find(|a| a.command == "quick-run-here").unwrap().argument.clone();
+        let res = plugin.run_command("quick-run-here", &mock.invocation(), arg.as_deref()).unwrap();
+        assert!(res.is_none());
+        assert_eq!(mock.pick_at_calls().len(), 1);
+        assert_eq!(mock.pick_at_calls()[0].path, web_xml);
+        assert_eq!(mock.pick_at_calls()[0].line, 0);
     }
 }
