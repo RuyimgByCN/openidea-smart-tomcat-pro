@@ -1,3 +1,7 @@
+## 0.3.4 (OpenIDEA v0.1.61 / API 1.24)
+
+- Assigned distinct OpenIDEA built-in icons (`web`, `trash`, `eyedropper`) to the `runConsole.toolbar` commands (`open-browser`, `clean-cache`, `toggle-console-highlight`) so toolbar buttons no longer repeat the plugin icon.
+
 ## 0.3.3 (OpenIDEA v0.1.61 / API 1.24)
 
 - Built against OpenIDEA `v0.1.61` (`engines.openidea = "^1.24"`).

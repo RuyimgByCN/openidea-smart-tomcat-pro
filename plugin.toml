@@ -1,12 +1,12 @@
 id = "ruyimg.smart-tomcat-pro"
 name = "SmartTomcat Pro"
-version = "0.3.3"
+version = "0.3.4"
 description = "1:1 port of JetBrains SmartTomcat Pro for OpenIDEA: unlimited multi-deployments (Directory, Exploded, WAR, IntelliJ Artifact), Tomcat Server Manager with in-IDE Apache Tomcat download and managed tomcat-users.xml, Guided Trusted Localhost HTTPS (mkcert / Local Dev CA), JDK selection, Maven & Gradle integration, session preservation, multiple instances, Services tool window, and live Java Debug & HotSwap."
 description-file = "DESCRIPTION.md"
 authors = ["ruyimg"]
 homepage = "https://github.com/RuyimgByCN/openidea-smart-tomcat-pro"
 license = "Apache-2.0"
-change-notes = "0.3.3 — OpenIDEA v0.1.61 (API 1.24): refreshes dynamic run configurations via host::refresh_run_configurations, fixes runConsole.toolbar when clause, adds gutter pick_at multi-config menu and live restart/stop session actions, and contributes the SmartTomcat Pro WAR project generator."
+change-notes = "0.3.4 — Assign distinct OpenIDEA built-in icons (web, trash, eyedropper) to the runConsole.toolbar commands (open-browser, clean-cache, toggle-console-highlight) so toolbar buttons no longer repeat the plugin icon."
 change-notes-file = "CHANGELOG.md"
 categories = ["frameworks", "tools"]
 icon = "icons/tomcat_pro.svg"
@@ -208,6 +208,7 @@ category = "SmartTomcat Pro"
 [[contributes.commands]]
 id = "open-browser"
 title = "SmartTomcat Pro: Open Application URL in Browser"
+icon = "web"
 category = "SmartTomcat Pro"
 
 [[contributes.commands]]
@@ -218,6 +219,7 @@ category = "SmartTomcat Pro"
 [[contributes.commands]]
 id = "clean-cache"
 title = "SmartTomcat Pro: Clean Work & Temp Cache"
+icon = "trash"
 category = "SmartTomcat Pro"
 
 [[contributes.commands]]
@@ -228,6 +230,7 @@ category = "SmartTomcat Pro"
 [[contributes.commands]]
 id = "toggle-console-highlight"
 title = "SmartTomcat Pro: Toggle Console Log Highlighting"
+icon = "eyedropper"
 category = "SmartTomcat Pro"
 
 [[contributes.commands]]
