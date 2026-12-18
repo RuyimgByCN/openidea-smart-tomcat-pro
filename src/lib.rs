@@ -1636,16 +1636,25 @@ impl SmartTomcatProPlugin {
         let norm_doc = doc_path.replace('\\', "/");
         for sess in &self.sessions {
             let root = sess.project_root.replace('\\', "/");
-            if !root.is_empty() && !norm_doc.starts_with(&root) {
+            let root_trimmed = root.trim_end_matches('/');
+            if !root_trimmed.is_empty()
+                && norm_doc != root_trimmed
+                && !norm_doc.starts_with(&format!("{root_trimmed}/"))
+            {
                 continue;
             }
-            if let Some(scan) = self.scans.get(&sess.project_root)
-                && let Some(art) = find_artifact_for_path(scan, doc_path)
-            {
-                if self.configs.iter().any(|c| {
-                    c.id == sess.config_id
-                        && c.deployments.iter().any(|d| d.source_path == art.source_path)
-                }) {
+            if let Some(scan) = self.scans.get(&sess.project_root) {
+                if let Some(art) = find_artifact_for_path(scan, doc_path) {
+                    if self.configs.iter().any(|c| {
+                        c.id == sess.config_id
+                            && c.deployments.iter().any(|d| d.source_path == art.source_path)
+                    }) {
+                        return Some(ActiveGutterSession {
+                            config_id: sess.config_id.clone(),
+                            config_name: sess.config_name.clone(),
+                        });
+                    }
+                } else if scan.artifacts.len() <= 1 {
                     return Some(ActiveGutterSession {
                         config_id: sess.config_id.clone(),
                         config_name: sess.config_name.clone(),
@@ -1680,7 +1689,7 @@ impl SmartTomcatProPlugin {
             .as_deref()
             .and_then(|p| find_artifact_for_path(&scan, p));
 
-        let mut matching: Vec<SmartTomcatProConfig> = if let Some(art) = &target_art {
+        let matching: Vec<SmartTomcatProConfig> = if let Some(art) = &target_art {
             self.configs
                 .iter()
                 .filter(|c| {
@@ -1690,16 +1699,12 @@ impl SmartTomcatProPlugin {
                 .cloned()
                 .collect()
         } else {
-            Vec::new()
-        };
-        if matching.is_empty() {
-            matching = self
-                .configs
+            self.configs
                 .iter()
                 .filter(|c| c.project_root == root)
                 .cloned()
-                .collect();
-        }
+                .collect()
+        };
 
         let cfg_id = if matching.len() > 1 && launch_mode.is_some() {
             let zh = is_zh();
@@ -1735,7 +1740,9 @@ impl SmartTomcatProPlugin {
             let chosen = if let Some(ref p) = pick_path {
                 match host::pick_at(title, p, pick_line, &items) {
                     Ok(v) => v,
-                    Err(_) => host::pick(title, &items)?,
+                    Err(Error::Cancelled) => return Ok(None),
+                    Err(Error::Invalid(_)) => host::pick(title, &items)?,
+                    Err(err) => return Err(err),
                 }
             } else {
                 host::pick(title, &items)?
@@ -3910,5 +3917,76 @@ mod tests {
         assert_eq!(mock.pick_at_calls().len(), 1);
         assert_eq!(mock.pick_at_calls()[0].path, web_xml);
         assert_eq!(mock.pick_at_calls()[0].line, 0);
+    }
+
+    #[test]
+    fn quick_here_and_gutter_session_respect_module_and_root_boundaries() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/pro-app"));
+        mock.add_file(
+            "/tmp/pro-app/mod-a/src/main/webapp/WEB-INF/web.xml",
+            "<web-app/>",
+        );
+        mock.add_file(
+            "/tmp/pro-app/mod-b/src/main/webapp/WEB-INF/web.xml",
+            "<web-app/>",
+        );
+        mock.add_file("/tmp/pro-app2/src/main/webapp/WEB-INF/web.xml", "<web-app/>");
+
+        let mut plugin = SmartTomcatProPlugin::default();
+        plugin
+            .activate(&mock.context("ruyimg.smart-tomcat-pro"))
+            .unwrap();
+        let inv = mock.invocation();
+        plugin.ensure_scanned(Some(&inv), true);
+
+        let cfg_a = plugin.create_default_config_for_root(
+            "/tmp/pro-app",
+            Some("/tmp/pro-app/mod-a/src/main/webapp/WEB-INF/web.xml"),
+        );
+        plugin.configs = vec![cfg_a.clone()];
+        plugin.sessions.push(RunningSession {
+            operation_id: "op-pro-a".into(),
+            config_id: cfg_a.id.clone(),
+            config_name: cfg_a.name.clone(),
+            instance_index: 1,
+            project_root: "/tmp/pro-app".into(),
+            http_port: cfg_a.http_port,
+            admin_port: cfg_a.admin_port,
+            ssl_enabled: false,
+            ssl_port: cfg_a.ssl_port,
+            context_path: cfg_a.primary_context_path(),
+            urls: vec!["http://localhost:8080/".into()],
+            debug: false,
+            url: "http://localhost:8080/".into(),
+        });
+
+        // `/tmp/pro-app2/...` must NOT match a running session from `/tmp/pro-app`.
+        assert!(plugin
+            .active_gutter_session_for_path("/tmp/pro-app2/src/main/webapp/WEB-INF/web.xml")
+            .is_none());
+        // Module B must NOT inherit Module A's running gutter session.
+        assert!(plugin
+            .active_gutter_session_for_path("/tmp/pro-app/mod-b/src/main/webapp/WEB-INF/web.xml")
+            .is_none());
+
+        // `create-config-here` on Module B must create a new config for Module B instead of reusing Module A.
+        plugin
+            .run_command(
+                "create-config-here",
+                &inv,
+                Some("/tmp/pro-app/mod-b/src/main/webapp/WEB-INF/web.xml"),
+            )
+            .unwrap();
+        assert_eq!(plugin.configs.len(), 2);
+        assert!(plugin
+            .configs
+            .iter()
+            .any(|c| c.deployments.iter().any(|d| d.source_path.contains("mod-b"))));
     }
 }
