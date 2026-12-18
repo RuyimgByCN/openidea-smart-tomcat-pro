@@ -1,3 +1,9 @@
+## 0.3.3 (OpenIDEA v0.1.61 / API 1.24)
+
+- Built against OpenIDEA `v0.1.61` (`engines.openidea = "^1.24"`).
+- Refreshes dynamic Run/Debug configurations via `host::refresh_run_configurations` and fixes `runConsole.toolbar` `when` context keys (`runConfigKind` / `runConfigId`).
+- Added gutter `pick_at` multi-config picker, live session `restart-config` / `stop-config` actions with multi-artifact/root boundary guards, and `smart-tomcat-pro-webapp` WAR project generator (`[[contributes.projectGenerators]]`).
+
 ## 0.3.2 (OpenIDEA v0.1.60 / API 1.23)
 
 - Built against OpenIDEA `v0.1.60` (`engines.openidea = "^1.23"`).

@@ -1,3 +1,9 @@
+## 0.3.3（适配 OpenIDEA v0.1.61 / API 1.24）
+
+- 基于 OpenIDEA `v0.1.61`（`engines.openidea = "^1.24"`）构建。
+- 通过 `host::refresh_run_configurations` 实时刷新动态运行配置，并修复 `runConsole.toolbar` 的 `when` 上下文键（`runConfigKind` / `runConfigId`）。
+- 新增装订线 `pick_at` 多配置菜单与运行中会话一键重启/停止（支持多制品与根路径边界隔离），并新增 `smart-tomcat-pro-webapp` WAR 新建项目生成器。
+
 ## 0.3.2（适配 OpenIDEA v0.1.60 / API 1.23）
 
 - 基于 OpenIDEA `v0.1.60`（`engines.openidea = "^1.23"`）构建。
