@@ -1,3 +1,9 @@
+## 0.3.5（适配 OpenIDEA API 1.26）
+
+- 升级插件清单与 SDK 至 OpenIDEA API 1.26（`engines.openidea = "^1.26"`）。
+- 新增跨调用后台启动任务（`begin_detached_task`），支持通过 `task-cancelled` 事件停止并清理任务。
+- 为多模块扫描与启动器操作增加 `call_budget` 预算保护。
+
 ## 0.3.3（适配 OpenIDEA v0.1.61 / API 1.24）
 
 - 基于 OpenIDEA `v0.1.61`（`engines.openidea = "^1.24"`）构建。

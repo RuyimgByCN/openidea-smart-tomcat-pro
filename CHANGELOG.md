@@ -1,3 +1,9 @@
+## 0.3.5 (OpenIDEA API 1.26)
+
+- Upgraded manifest and SDK to OpenIDEA API 1.26 (`engines.openidea = "^1.26"`).
+- Added cross-call detached startup task (`begin_detached_task`) with `task-cancelled` stop/cleanup handling.
+- Added `call_budget` guards for multi-module scanning and launcher operations.
+
 ## 0.3.4 (OpenIDEA v0.1.61 / API 1.24)
 
 - Assigned distinct OpenIDEA built-in icons (`web`, `trash`, `eyedropper`) to the `runConsole.toolbar` commands (`open-browser`, `clean-cache`, `toggle-console-highlight`) so toolbar buttons no longer repeat the plugin icon.

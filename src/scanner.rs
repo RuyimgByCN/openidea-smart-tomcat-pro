@@ -20,6 +20,16 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
     let mut has_maven = false;
     let mut has_gradle = false;
 
+    if !crate::launcher::has_call_budget(crate::launcher::MIN_SCAN_BUDGET_MS) {
+        return ProjectScan {
+            project_root: root,
+            project_name,
+            artifacts: Vec::new(),
+            module_paths: module_paths.into_iter().collect(),
+            build_tool: "none".to_owned(),
+        };
+    }
+
     let pom_files = project.find_files("**/pom.xml", 128).unwrap_or_default();
     let gradle_files = project.find_files("**/build.gradle*", 128).unwrap_or_default();
     let web_xml_files = if auto_detect {
@@ -41,6 +51,9 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
     };
 
     for pom in &pom_files {
+        if !crate::launcher::has_call_budget(crate::launcher::MIN_SCAN_BUDGET_MS) {
+            break;
+        }
         has_maven = true;
         let mod_rel = module_dir_rel(&root, pom);
         module_paths.insert(mod_rel.clone());
@@ -103,6 +116,9 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
     }
 
     for gradle in &gradle_files {
+        if !crate::launcher::has_call_budget(crate::launcher::MIN_SCAN_BUDGET_MS) {
+            break;
+        }
         if !gradle.ends_with("build.gradle") && !gradle.ends_with("build.gradle.kts") {
             continue;
         }
@@ -150,6 +166,9 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
     }
 
     for web_xml in &web_xml_files {
+        if !crate::launcher::has_call_budget(crate::launcher::MIN_SCAN_BUDGET_MS) {
+            break;
+        }
         let Some(deploy_rel) = deployment_dir_from_web_xml(&root, web_xml) else {
             continue;
         };
@@ -203,6 +222,9 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
     }
 
     for war in &war_files {
+        if !crate::launcher::has_call_budget(crate::launcher::MIN_SCAN_BUDGET_MS) {
+            break;
+        }
         let rel = relative_path(&root, war).replace('\\', "/");
         if rel.ends_with(".original") {
             continue;
@@ -234,6 +256,9 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
     }
 
     for art_file in &idea_artifact_files {
+        if !crate::launcher::has_call_budget(crate::launcher::MIN_SCAN_BUDGET_MS) {
+            break;
+        }
         if let Ok(xml) = project.read_file(art_file) {
             for art in parse_idea_artifact_xml(strip_bom(&xml), &root, &module_paths) {
                 insert_artifact(&mut artifacts_by_key, art);
@@ -241,7 +266,9 @@ pub fn scan_project_artifacts(project: &Project, auto_detect: bool) -> ProjectSc
         }
     }
 
-    enrich_artifacts_with_ide_artifacts(project, &root, &mut artifacts_by_key);
+    if crate::launcher::has_call_budget(crate::launcher::MIN_SCAN_BUDGET_MS) {
+        enrich_artifacts_with_ide_artifacts(project, &root, &mut artifacts_by_key);
+    }
 
     let build_tool = if has_maven {
         "maven".to_owned()

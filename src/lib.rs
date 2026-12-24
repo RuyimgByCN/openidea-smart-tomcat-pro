@@ -9,9 +9,10 @@ pub mod xml_gen;
 use crate::console_rules::smart_tomcat_console_rules;
 use crate::gutter::{ActiveGutterSession, compute_gutter_actions_with_state};
 use crate::launcher::{
-    build_before_launch, build_java_boot_args, clean_cache, default_tomcat_install_dir,
-    detect_ide_jdks, detect_jdks, detect_servers, download_tomcat, effective_catalina_base,
-    ensure_launcher_jar, format_plugin_stop_command, https_setup, https_status,
+    MIN_BUILD_BUDGET_MS, MIN_PROBE_BUDGET_MS, MIN_SCAN_BUDGET_MS, build_before_launch,
+    build_java_boot_args, clean_cache, default_tomcat_install_dir, detect_ide_jdks, detect_jdks,
+    detect_servers, download_tomcat, effective_catalina_base, ensure_call_budget,
+    ensure_launcher_jar, format_plugin_stop_command, has_call_budget, https_setup, https_status,
     is_path_inside_project, join_host_path, launch_spec_path, list_files_in_dir,
     list_tomcat_versions, materialize_config, parse_java_major_version, preview_config,
     probe_server, read_logs, read_tomcat_users, stop_server, write_launch_spec,
@@ -92,6 +93,13 @@ struct RunConfigSnapshotInput {
     detected: bool,
 }
 
+struct ActiveDetachedTask {
+    task: host::Task,
+    project_root: Option<String>,
+    config_id: Option<String>,
+    operation_id: Option<String>,
+}
+
 #[derive(Default)]
 pub struct SmartTomcatProPlugin {
     servers: Vec<TomcatServer>,
@@ -101,6 +109,7 @@ pub struct SmartTomcatProPlugin {
     scans: BTreeMap<String, ProjectScan>,
     previews: BTreeMap<String, PreviewResult>,
     logs_cache: BTreeMap<String, String>,
+    active_tasks: BTreeMap<String, ActiveDetachedTask>,
     console_highlight_override: Option<bool>,
     configure_tip_dismissed: bool,
     pending_panel_action: Option<Value>,
@@ -213,6 +222,91 @@ impl SmartTomcatProPlugin {
         format!("{prefix}-{}", self.next_seq)
     }
 
+    fn make_task_id(kind: &str, key: &str) -> String {
+        let sanitized = sanitize_config_id(key);
+        let raw = format!("{kind}:{sanitized}");
+        if raw.len() <= 128 {
+            raw
+        } else {
+            raw[..128].to_owned()
+        }
+    }
+
+    fn start_tracked_task(
+        &mut self,
+        id: &str,
+        title: &str,
+        project_root: Option<String>,
+        config_id: Option<String>,
+    ) -> Option<host::Task> {
+        self.active_tasks.remove(id);
+        match host::begin_detached_task(id, title) {
+            Ok(task) => {
+                self.active_tasks.insert(
+                    id.to_owned(),
+                    ActiveDetachedTask {
+                        task,
+                        project_root,
+                        config_id,
+                        operation_id: None,
+                    },
+                );
+                None
+            }
+            Err(_) => Some(host::begin_task(title, true)),
+        }
+    }
+
+    fn report_tracked_task(&self, id: &str, done: u32, total: Option<u32>, message: Option<&str>) {
+        if let Some(entry) = self.active_tasks.get(id) {
+            entry.task.report(done, total, message);
+        }
+    }
+
+    fn is_tracked_task_cancelled(&self, id: &str) -> bool {
+        self.active_tasks
+            .get(id)
+            .is_some_and(|entry| entry.task.is_cancelled())
+    }
+
+    fn finish_tracked_task(&mut self, id: &str) {
+        self.active_tasks.remove(id);
+    }
+
+    fn finish_tasks_for_config(&mut self, config_id: &str) {
+        self.active_tasks
+            .retain(|_, t| t.config_id.as_deref() != Some(config_id));
+    }
+
+    fn finish_tasks_for_operation(&mut self, operation_id: &str) {
+        self.active_tasks
+            .retain(|_, t| t.operation_id.as_deref() != Some(operation_id));
+    }
+
+    fn finish_tasks_for_project(&mut self, project_root: &str) {
+        self.active_tasks
+            .retain(|_, t| t.project_root.as_deref() != Some(project_root));
+    }
+
+    fn parse_cancelled_task_id(data: &str) -> Option<String> {
+        if let Ok(val) = serde_json::from_str::<Value>(data) {
+            if let Some(id) = val.as_str() {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            if let Some(id) = val.get("id").and_then(Value::as_str) {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        let trimmed = data.trim().trim_matches('"');
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
     fn resolve_project(&mut self, ctx: Option<&Invocation<'_>>) -> Option<Project> {
         if let Some(c) = ctx
             && let Some(p) = c.project()
@@ -265,7 +359,7 @@ impl SmartTomcatProPlugin {
         let project = self.resolve_project(ctx)?;
         let root = project.root().ok()?;
         let auto_detect = host::setting_bool("autoDetectWebapps").unwrap_or(true);
-        if force || !self.scans.contains_key(&root) {
+        if (force || !self.scans.contains_key(&root)) && has_call_budget(MIN_SCAN_BUDGET_MS) {
             let scan = scan_project_artifacts(&project, auto_detect);
             self.scans.insert(root.clone(), scan);
         }
@@ -275,6 +369,9 @@ impl SmartTomcatProPlugin {
     fn host_java_is_9_or_newer(&mut self, project: Option<&Project>) -> bool {
         if let Some(major) = self.java_major {
             return major >= 9;
+        }
+        if !has_call_budget(MIN_PROBE_BUDGET_MS) {
+            return false;
         }
         let cmd = openidea_plugin::host::Command::new("java").arg("-version");
         let probed = host::run_command(&cmd, project, None).ok().and_then(|out| {
@@ -317,6 +414,7 @@ impl SmartTomcatProPlugin {
             stop_server(cfg.admin_port, Some(wait_port), proj)?;
         }
         self.sessions.retain(|s| s.config_id != config_id);
+        self.finish_tasks_for_config(config_id);
         Ok(())
     }
 
@@ -572,6 +670,7 @@ impl SmartTomcatProPlugin {
         if let Some(p) = project.as_ref()
             && !eff_root.is_empty()
             && !self.scans.contains_key(&eff_root)
+            && has_call_budget(MIN_SCAN_BUDGET_MS)
         {
             let auto_detect = host::setting_bool("autoDetectWebapps").unwrap_or(true);
             self.scans
@@ -621,8 +720,21 @@ impl SmartTomcatProPlugin {
         validate_config(&cfg).map_err(Error::Invalid)?;
         self.validate_catalina_base_not_home(&cfg)
             .map_err(Error::Invalid)?;
+        ensure_call_budget(MIN_PROBE_BUDGET_MS, "prepare-run-config")?;
+
+        let prepare_title = if is_zh() {
+            format!("正在准备运行配置：{}", cfg.name)
+        } else {
+            format!("Preparing Tomcat configuration: {}", cfg.name)
+        };
+        let task = host::begin_task(&prepare_title, true);
+        task.report(1, Some(3), Some("Ensuring launcher JAR..."));
 
         let (plugin_dir, launcher_jar) = ensure_launcher_jar()?;
+        if task.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        task.report(2, Some(3), Some("Building launch specification..."));
         let apply_env_in_child = !cfg.env_vars.is_empty() || !cfg.pass_parent_envs;
         let (server, catalina_base, mut spec) =
             self.prepare_spec_for_config(&cfg, project.as_ref(), &eff_root, apply_env_in_child)?;
@@ -642,6 +754,10 @@ impl SmartTomcatProPlugin {
             spec.debug_child = true;
         }
         let spec_path = write_launch_spec(&plugin_dir, &spec)?;
+        if task.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        task.report(3, Some(3), Some("Probing JVM arguments..."));
         let add_opens = self.host_java_is_9_or_newer(project.as_ref());
         let boot_args = build_java_boot_args(
             &launcher_jar,
@@ -1439,6 +1555,7 @@ impl SmartTomcatProPlugin {
             .unwrap_or_else(|| self.current_project_root());
         if let Some(p) = project.as_ref()
             && !self.scans.contains_key(&root)
+            && has_call_budget(MIN_SCAN_BUDGET_MS)
         {
             let auto_detect = host::setting_bool("autoDetectWebapps").unwrap_or(true);
             self.scans.insert(root.clone(), scan_project_artifacts(p, auto_detect));
@@ -1464,6 +1581,7 @@ impl SmartTomcatProPlugin {
             );
             return Err(err);
         }
+        ensure_call_budget(MIN_PROBE_BUDGET_MS, "launch-config")?;
 
         if !cfg.allow_multiple_instances
             && self.sessions.iter().any(|s| s.config_id == cfg.id)
@@ -1471,12 +1589,37 @@ impl SmartTomcatProPlugin {
             let _ = self.stop_config_instance(&cfg.id, project.as_ref());
         }
 
-        let (plugin_dir, launcher_jar) = ensure_launcher_jar()?;
+        let startup_task_id = Self::make_task_id("startup", &cfg.id);
+        let startup_title = if is_zh() {
+            format!("正在启动 Tomcat：{}", cfg.name)
+        } else {
+            format!("Starting Tomcat: {}", cfg.name)
+        };
+        let fallback_task = self.start_tracked_task(
+            &startup_task_id,
+            &startup_title,
+            Some(root.clone()),
+            Some(cfg.id.clone()),
+        );
+        if let Some(t) = fallback_task.as_ref() {
+            t.report(1, Some(3), Some("Preparing Tomcat launch spec..."));
+        } else {
+            self.report_tracked_task(&startup_task_id, 1, Some(3), Some("Preparing Tomcat launch spec..."));
+        }
+
+        let (plugin_dir, launcher_jar) = match ensure_launcher_jar() {
+            Ok(v) => v,
+            Err(err) => {
+                self.finish_tracked_task(&startup_task_id);
+                return Err(err);
+            }
+        };
         let apply_env_in_child = !debug && (!cfg.env_vars.is_empty() || !cfg.pass_parent_envs);
         let (server, catalina_base, spec) =
             match self.prepare_spec_for_config(&cfg, project.as_ref(), &root, apply_env_in_child) {
                 Ok(v) => v,
                 Err(err) => {
+                    self.finish_tracked_task(&startup_task_id);
                     let _ = host::message(
                         NotificationLevel::Error,
                         if is_zh() { "SmartTomcat Pro 启动检查失败" } else { "SmartTomcat Pro Preflight Failed" },
@@ -1485,7 +1628,26 @@ impl SmartTomcatProPlugin {
                     return Err(err);
                 }
             };
-        let spec_path = write_launch_spec(&plugin_dir, &spec)?;
+        let spec_path = match write_launch_spec(&plugin_dir, &spec) {
+            Ok(p) => p,
+            Err(err) => {
+                self.finish_tracked_task(&startup_task_id);
+                return Err(err);
+            }
+        };
+        let is_cancelled = fallback_task
+            .as_ref()
+            .is_some_and(|t| t.is_cancelled())
+            || self.is_tracked_task_cancelled(&startup_task_id);
+        if is_cancelled {
+            self.finish_tracked_task(&startup_task_id);
+            return Err(Error::Cancelled);
+        }
+        if let Some(t) = fallback_task.as_ref() {
+            t.report(2, Some(3), Some("Launching Tomcat JVM..."));
+        } else {
+            self.report_tracked_task(&startup_task_id, 2, Some(3), Some("Launching Tomcat JVM..."));
+        }
         let add_opens = self.host_java_is_9_or_newer(project.as_ref());
         let boot_args = build_java_boot_args(
             &launcher_jar,
@@ -1496,21 +1658,28 @@ impl SmartTomcatProPlugin {
             add_opens,
         );
 
-        let op_id = if debug {
+        let op_res = if debug {
             let native_cfg_id = format!("cfg-{}", sanitize_config_id(&cfg.id));
             match host::start_run(&native_cfg_id, &[], true) {
-                Ok(id) => id,
-                Err(Error::NotFound(_)) => host::start_run(RUNNER_CONFIG_ID, &boot_args, true)?,
-                Err(err) => return Err(err),
+                Ok(id) => Ok(id),
+                Err(Error::NotFound(_)) => host::start_run(RUNNER_CONFIG_ID, &boot_args, true),
+                Err(err) => Err(err),
             }
         } else {
             match host::start_run(RUNNER_CONFIG_ID, &boot_args, false) {
-                Ok(id) => id,
+                Ok(id) => Ok(id),
                 Err(Error::NotFound(_)) => {
-                    host::open_terminal(&cfg.name, "java", &boot_args)?;
-                    format!("term-{}", self.next_id("inst"))
+                    host::open_terminal(&cfg.name, "java", &boot_args)
+                        .map(|()| format!("term-{}", self.next_id("inst")))
                 }
-                Err(err) => return Err(err),
+                Err(err) => Err(err),
+            }
+        };
+        let op_id = match op_res {
+            Ok(id) => id,
+            Err(err) => {
+                self.finish_tracked_task(&startup_task_id);
+                return Err(err);
             }
         };
 
@@ -1525,6 +1694,12 @@ impl SmartTomcatProPlugin {
         let urls = build_all_app_urls(&cfg);
         let url = urls.first().cloned().unwrap_or_else(|| build_app_url(&cfg));
         let eff_root = spec.project_root.clone();
+
+        if let Some(entry) = self.active_tasks.get_mut(&startup_task_id) {
+            entry.operation_id = Some(op_id.clone());
+            entry.project_root = Some(eff_root.clone());
+            entry.task.report(3, Some(3), Some("Waiting for Tomcat startup..."));
+        }
 
         if !cfg.allow_multiple_instances {
             self.sessions.retain(|s| s.config_id != cfg.id);
@@ -1568,9 +1743,12 @@ impl SmartTomcatProPlugin {
             "Select Apache Tomcat Installation Directory"
         };
         let picked = host::pick_directory(title, None)?.ok_or(Error::Cancelled)?;
-        let probe = probe_server(&picked, proj.as_ref())?;
-        let srv = self.upsert_server_from_probe(probe, None);
         let root = proj.as_ref().and_then(|p| p.root().ok());
+        let probe = {
+            let _task = host::begin_task("Probing Tomcat server...", true);
+            probe_server(&picked, proj.as_ref())?
+        };
+        let srv = self.upsert_server_from_probe(probe, None);
         self.sync_ui_surfaces(root.as_deref());
         host::notify(
             NotificationLevel::Info,
@@ -1586,6 +1764,8 @@ impl SmartTomcatProPlugin {
 
     fn cmd_detect_servers(&mut self, ctx: &Invocation<'_>) -> Result<Option<String>, Error> {
         let proj = self.resolve_project(Some(ctx));
+        let root = proj.as_ref().and_then(|p| p.root().ok());
+        let _task = host::begin_task("Detecting Tomcat servers...", true);
         let detected = detect_servers(proj.as_ref())?;
         let mut added = 0usize;
         for p in detected {
@@ -1596,7 +1776,6 @@ impl SmartTomcatProPlugin {
             }
         }
         self.ensure_jdks_loaded(proj.as_ref(), true);
-        let root = proj.as_ref().and_then(|p| p.root().ok());
         self.sync_ui_surfaces(root.as_deref());
         host::notify(
             NotificationLevel::Info,
@@ -1797,16 +1976,17 @@ impl SmartTomcatProPlugin {
             }
             "detectServers" => {
                 let proj = self.resolve_project(Some(ctx));
+                let root = proj
+                    .as_ref()
+                    .and_then(|p| p.root().ok())
+                    .unwrap_or_else(|| self.current_project_root());
+                let _task = host::begin_task("Detecting Tomcat servers...", true);
                 match detect_servers(proj.as_ref()) {
                     Ok(list) => {
                         for p in list {
                             self.upsert_server_from_probe(p, None);
                         }
                         self.ensure_jdks_loaded(proj.as_ref(), true);
-                        let root = proj
-                            .as_ref()
-                            .and_then(|p| p.root().ok())
-                            .unwrap_or_else(|| self.current_project_root());
                         self.sync_ui_surfaces(Some(&root));
                         Ok(self.build_snapshot_json(&root))
                     }
@@ -1841,7 +2021,10 @@ impl SmartTomcatProPlugin {
                 } else {
                     Ok(path.to_owned())
                 };
-                match chosen.and_then(|dir| probe_server(&dir, proj.as_ref()).map_err(|e| e.to_string())) {
+                match chosen.and_then(|dir| {
+                    let _task = host::begin_task("Probing Tomcat server...", true);
+                    probe_server(&dir, proj.as_ref()).map_err(|e| e.to_string())
+                }) {
                     Ok(probe) => {
                         let srv = self.upsert_server_from_probe(probe, None);
                         let root = proj
@@ -1970,6 +2153,10 @@ impl SmartTomcatProPlugin {
                 let version = params.get("version").and_then(Value::as_str).unwrap_or("").trim();
                 let install_dir = params.get("installDir").and_then(Value::as_str);
                 let proj = self.resolve_project(Some(ctx));
+                let _task = host::begin_task(
+                    &format!("Downloading Apache Tomcat {version}..."),
+                    true,
+                );
                 match download_tomcat(version, install_dir, proj.as_ref()) {
                     Ok(dl) => {
                         let srv = self.upsert_server_from_probe(dl.server.clone(), Some(true));
@@ -2282,10 +2469,16 @@ impl SmartTomcatProPlugin {
                     .and_then(|p| p.root().ok())
                     .unwrap_or_else(|| self.current_project_root());
                 if let Some(cfg) = self.configs.iter().find(|c| c.id == cfg_id).cloned() {
-                    match self
-                        .prepare_spec_for_config(&cfg, proj.as_ref(), &root, false)
-                        .and_then(|(_, _, spec)| build_before_launch(&spec, proj.as_ref()))
-                    {
+                    let build_res = ensure_call_budget(MIN_BUILD_BUDGET_MS, "build-before-launch")
+                        .and_then(|()| {
+                            let _task = host::begin_task(
+                                &format!("Building before launch: {}", cfg.name),
+                                true,
+                            );
+                            self.prepare_spec_for_config(&cfg, proj.as_ref(), &root, false)
+                                .and_then(|(_, _, spec)| build_before_launch(&spec, proj.as_ref()))
+                        });
+                    match build_res {
                         Ok(res) => Ok(json!({ "build": res })),
                         Err(e) => Err(e.to_string()),
                     }
@@ -2513,6 +2706,7 @@ impl Plugin for SmartTomcatProPlugin {
     }
 
     fn deactivate(&mut self) {
+        self.active_tasks.clear();
         let _ = host::set_console_rules(&[]);
         let _ = host::set_console_links(&[]);
     }
@@ -2589,8 +2783,14 @@ impl Plugin for SmartTomcatProPlugin {
                     .find(|c| c.id == cfg_id)
                     .cloned()
                     .ok_or_else(|| Error::NotFound("Configuration not found".into()))?;
-                let (_, _, spec) = self.prepare_spec_for_config(&cfg, proj.as_ref(), &root, false)?;
-                let res = build_before_launch(&spec, proj.as_ref())?;
+                ensure_call_budget(MIN_BUILD_BUDGET_MS, "build-before-launch")?;
+                let _task = host::begin_task(
+                    &format!("Building before launch: {}", cfg.name),
+                    true,
+                );
+                let res = self
+                    .prepare_spec_for_config(&cfg, proj.as_ref(), &root, false)
+                    .and_then(|(_, _, spec)| build_before_launch(&spec, proj.as_ref()))?;
                 host::notify(
                     NotificationLevel::Info,
                     "SmartTomcat Pro",
@@ -2718,6 +2918,7 @@ impl Plugin for SmartTomcatProPlugin {
 
         for event in events {
             if let Some(started) = event.run_started() {
+                self.finish_tasks_for_operation(&started.id);
                 let raw_cfg = started
                     .config
                     .strip_prefix("plugin:ruyimg.smart-tomcat-pro:smart-tomcat-pro-config:")
@@ -2734,44 +2935,57 @@ impl Plugin for SmartTomcatProPlugin {
                             || format!("cfg-{}", sanitize_config_id(&c.id)) == raw_cfg
                     })
                     .cloned()
-                    && !self
+                {
+                    self.finish_tasks_for_config(&cfg.id);
+                    if !self
                         .sessions
                         .iter()
                         .any(|s| s.operation_id == started.id && s.config_id == cfg.id)
-                {
-                    let instance_index = (self
-                        .sessions
-                        .iter()
-                        .filter(|s| s.config_id == cfg.id)
-                        .map(|s| s.instance_index)
-                        .max()
-                        .unwrap_or(0))
-                        + 1;
-                    let urls = build_all_app_urls(&cfg);
-                    let url = urls.first().cloned().unwrap_or_else(|| build_app_url(&cfg));
-                    if !cfg.allow_multiple_instances {
-                        self.sessions.retain(|s| s.config_id != cfg.id);
+                    {
+                        let instance_index = (self
+                            .sessions
+                            .iter()
+                            .filter(|s| s.config_id == cfg.id)
+                            .map(|s| s.instance_index)
+                            .max()
+                            .unwrap_or(0))
+                            + 1;
+                        let urls = build_all_app_urls(&cfg);
+                        let url = urls.first().cloned().unwrap_or_else(|| build_app_url(&cfg));
+                        if !cfg.allow_multiple_instances {
+                            self.sessions.retain(|s| s.config_id != cfg.id);
+                        }
+                        self.sessions.push(RunningSession {
+                            operation_id: started.id,
+                            config_id: cfg.id.clone(),
+                            config_name: cfg.name.clone(),
+                            instance_index,
+                            project_root: cfg.project_root.clone(),
+                            http_port: cfg.http_port,
+                            admin_port: cfg.admin_port,
+                            ssl_enabled: cfg.ssl_enabled,
+                            ssl_port: cfg.ssl_port,
+                            context_path: cfg.primary_context_path(),
+                            urls,
+                            debug: started.debug,
+                            url,
+                        });
+                        sessions_dirty = true;
                     }
-                    self.sessions.push(RunningSession {
-                        operation_id: started.id,
-                        config_id: cfg.id.clone(),
-                        config_name: cfg.name.clone(),
-                        instance_index,
-                        project_root: cfg.project_root.clone(),
-                        http_port: cfg.http_port,
-                        admin_port: cfg.admin_port,
-                        ssl_enabled: cfg.ssl_enabled,
-                        ssl_port: cfg.ssl_port,
-                        context_path: cfg.primary_context_path(),
-                        urls,
-                        debug: started.debug,
-                        url,
-                    });
-                    sessions_dirty = true;
                 }
                 continue;
             }
             if let Some(exited) = event.run_exited() {
+                self.finish_tasks_for_operation(&exited.id);
+                let exited_cfg_ids: Vec<String> = self
+                    .sessions
+                    .iter()
+                    .filter(|s| s.operation_id == exited.id)
+                    .map(|s| s.config_id.clone())
+                    .collect();
+                for cfg_id in exited_cfg_ids {
+                    self.finish_tasks_for_config(&cfg_id);
+                }
                 let before = self.sessions.len();
                 self.sessions.retain(|s| s.operation_id != exited.id);
                 if self.sessions.len() != before {
@@ -2782,6 +2996,7 @@ impl Plugin for SmartTomcatProPlugin {
             match event {
                 Event::ProjectClosed(closed_root) => {
                     self.scans.remove(closed_root);
+                    self.finish_tasks_for_project(closed_root);
                     if self.last_project_root.as_deref() == Some(closed_root.as_str()) {
                         self.last_project_root = None;
                     }
@@ -2789,6 +3004,24 @@ impl Plugin for SmartTomcatProPlugin {
                     self.sessions.retain(|s| s.project_root != *closed_root);
                     if self.sessions.len() != before {
                         sessions_dirty = true;
+                    }
+                }
+                Event::Other { kind, data } if kind == "task-cancelled" => {
+                    if let Some(task_id) = Self::parse_cancelled_task_id(data)
+                        && let Some(entry) = self.active_tasks.remove(&task_id)
+                    {
+                        if let Some(op_id) = entry.operation_id.as_deref() {
+                            let _ = host::stop_run(op_id);
+                            let before = self.sessions.len();
+                            self.sessions.retain(|s| s.operation_id != op_id);
+                            if self.sessions.len() != before {
+                                sessions_dirty = true;
+                            }
+                        } else if let Some(cfg_id) = entry.config_id.as_deref() {
+                            let proj = self.resolve_project(Some(ctx));
+                            let _ = self.stop_config_instance(cfg_id, proj.as_ref());
+                            sessions_dirty = true;
+                        }
                     }
                 }
                 Event::Other { kind, data } if kind == "build-synced" => {
@@ -3988,5 +4221,168 @@ mod tests {
             .configs
             .iter()
             .any(|c| c.deployments.iter().any(|d| d.source_path.contains("mod-b"))));
+    }
+
+    #[test]
+    fn api_126_call_budget_guards_probes_builds_and_scans() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/budget-demo"));
+        mock.add_file(
+            "/tmp/budget-demo/src/main/webapp/WEB-INF/web.xml",
+            "<web-app/>",
+        );
+
+        let mut plugin = SmartTomcatProPlugin::default();
+        plugin
+            .activate(&mock.context("ruyimg.smart-tomcat-pro"))
+            .unwrap();
+        plugin.servers.push(TomcatServer {
+            id: "srv-budget".into(),
+            name: "Tomcat 10".into(),
+            tomcat_home: "/opt/tomcat10".into(),
+            version: "10.1.34".into(),
+            major_version: 10,
+            is_tomee: false,
+            is_default: true,
+            managed_install: false,
+            default_http_port: 8080,
+            default_admin_port: 8005,
+            imported_users: vec![],
+            managed_users: vec![],
+        });
+        let mut cfg = plugin.create_default_config_for_root("/tmp/budget-demo", None);
+        cfg.id = "cfg-budget".into();
+        cfg.server_id = "srv-budget".into();
+        plugin.configs = vec![cfg.clone()];
+
+        // Low interrupt_ms budget must yield/fail cleanly without running commands or full scans.
+        mock.set_call_budget(None, 100);
+        let inv = mock.invocation();
+        let proj = inv.project().unwrap();
+        let scan = scan_project_artifacts(&proj, true);
+        assert!(scan.artifacts.is_empty());
+        assert!(!plugin.host_java_is_9_or_newer(Some(&proj)));
+        assert!(matches!(
+            probe_server("/opt/tomcat10", Some(&proj)),
+            Err(Error::Failed(msg)) if msg.contains("Insufficient call budget")
+        ));
+        let (_, _, spec) = plugin
+            .prepare_spec_for_config(&cfg, Some(&proj), "/tmp/budget-demo", false)
+            .unwrap();
+        assert!(matches!(
+            build_before_launch(&spec, Some(&proj)),
+            Err(Error::Failed(msg)) if msg.contains("Insufficient call budget")
+        ));
+        assert!(matches!(
+            plugin.launch_config("cfg-budget", false, &inv),
+            Err(Error::Failed(msg)) if msg.contains("Insufficient call budget")
+        ));
+
+        // Low answer_ms with high interrupt_ms must also guard cleanly.
+        mock.set_call_budget(Some(50), 5000);
+        assert!(matches!(
+            probe_server("/opt/tomcat10", Some(&proj)),
+            Err(Error::Failed(msg)) if msg.contains("Insufficient call budget")
+        ));
+        assert!(matches!(
+            plugin.run_command(
+                "prepare-run-config",
+                &inv,
+                Some(&json!({ "id": "cfg-budget", "projectRoot": "/tmp/budget-demo" }).to_string())
+            ),
+            Err(Error::Failed(msg)) if msg.contains("Insufficient call budget")
+        ));
+
+        // Sufficient budget allows scanning to succeed normally.
+        mock.set_call_budget(Some(4000), 5000);
+        let scan_ok = scan_project_artifacts(&proj, true);
+        assert!(!scan_ok.artifacts.is_empty());
+    }
+
+    #[test]
+    fn api_126_detached_task_lifecycle_fallback_and_task_cancelled() {
+        let mock = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "events",
+            "process:java",
+        ]);
+        mock.set_project_root(Some("/tmp/detached-demo"));
+        mock.add_file(
+            "/tmp/detached-demo/src/main/webapp/WEB-INF/web.xml",
+            "<web-app/>",
+        );
+
+        let mut plugin = SmartTomcatProPlugin::default();
+        plugin
+            .activate(&mock.context("ruyimg.smart-tomcat-pro"))
+            .unwrap();
+        plugin.servers.push(TomcatServer {
+            id: "srv-detached".into(),
+            name: "Tomcat 10".into(),
+            tomcat_home: "/opt/tomcat10".into(),
+            version: "10.1.34".into(),
+            major_version: 10,
+            is_tomee: false,
+            is_default: true,
+            managed_install: false,
+            default_http_port: 8080,
+            default_admin_port: 8005,
+            imported_users: vec![],
+            managed_users: vec![],
+        });
+        let mut cfg = plugin.create_default_config_for_root("/tmp/detached-demo", None);
+        cfg.id = "cfg-detached".into();
+        cfg.name = "Detached Demo".into();
+        cfg.server_id = "srv-detached".into();
+        plugin.configs = vec![cfg];
+
+        let inv = mock.invocation();
+
+        // 1. launch_config keeps a detached task open until task-cancelled arrives.
+        let op_id = plugin.launch_config("cfg-detached", false, &inv).unwrap();
+        assert!(!op_id.is_empty());
+        assert!(plugin.active_tasks.contains_key("startup:cfg-detached"));
+        assert!(mock.tasks().iter().any(|t| t.detached_id.as_deref() == Some("startup:cfg-detached") && !t.ended));
+
+        plugin.handle_events(
+            &[Event::Other {
+                kind: "task-cancelled".into(),
+                data: "\"startup:cfg-detached\"".into(),
+            }],
+            &inv,
+        );
+        assert!(!plugin.active_tasks.contains_key("startup:cfg-detached"));
+        assert!(plugin.sessions.is_empty());
+        assert!(mock.tasks().iter().all(|t| t.ended));
+
+        // 2. launch_config detached task is also dropped cleanly on ProjectClosed.
+        let _ = plugin.launch_config("cfg-detached", false, &inv).unwrap();
+        assert!(plugin.active_tasks.contains_key("startup:cfg-detached"));
+        plugin.handle_events(&[Event::ProjectClosed("/tmp/detached-demo".into())], &inv);
+        assert!(plugin.active_tasks.is_empty());
+        assert!(mock.tasks().iter().all(|t| t.ended));
+
+        // 3. When 4 detached tasks are already open, fallback to begin_task works and finishes cleanly.
+        let t1 = host::begin_detached_task("ext-1", "Ext 1").unwrap();
+        let t2 = host::begin_detached_task("ext-2", "Ext 2").unwrap();
+        let t3 = host::begin_detached_task("ext-3", "Ext 3").unwrap();
+        let t4 = host::begin_detached_task("ext-4", "Ext 4").unwrap();
+
+        let op_id2 = plugin.launch_config("cfg-detached", false, &inv).unwrap();
+        assert!(!op_id2.is_empty());
+        // Fallback task is call-scoped and must already be dropped after launch_config returns.
+        assert!(!plugin.active_tasks.contains_key("startup:cfg-detached"));
+        assert!(mock
+            .tasks()
+            .iter()
+            .any(|t| t.detached_id.is_none() && t.title.contains("Detached Demo") && t.ended));
+
+        drop((t1, t2, t3, t4));
     }
 }

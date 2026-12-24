@@ -10,6 +10,34 @@ use openidea_plugin::{Error, Project, host};
 pub static LAUNCHER_JAR: &[u8] = include_bytes!("../launcher/smart-tomcat-pro-launcher.jar");
 const LAUNCHER_JAR_NAME: &str = "smart-tomcat-pro-launcher-0.2.0.jar";
 
+pub const MIN_SCAN_BUDGET_MS: u32 = 250;
+pub const MIN_PROBE_BUDGET_MS: u32 = 300;
+pub const MIN_BUILD_BUDGET_MS: u32 = 800;
+
+pub fn has_call_budget(min_ms: u32) -> bool {
+    let budget = host::call_budget();
+    if budget.interrupt_ms < min_ms {
+        return false;
+    }
+    if let Some(answer_ms) = budget.answer_ms
+        && answer_ms < min_ms
+    {
+        return false;
+    }
+    true
+}
+
+pub fn ensure_call_budget(min_ms: u32, operation: &str) -> Result<(), Error> {
+    if has_call_budget(min_ms) {
+        return Ok(());
+    }
+    let budget = host::call_budget();
+    Err(Error::Failed(format!(
+        "Insufficient call budget for {operation} (interrupt={}ms, answer={:?}ms, required={}ms)",
+        budget.interrupt_ms, budget.answer_ms, min_ms
+    )))
+}
+
 pub fn join_host_path(dir: &str, name: &str) -> String {
     let sep = if is_windows_path(dir) { '\\' } else { '/' };
     let trimmed = dir.trim_end_matches(['/', '\\']);
@@ -268,6 +296,7 @@ fn run_launcher_action(
     project: Option<&Project>,
     fallback_err: &str,
 ) -> Result<String, Error> {
+    ensure_call_budget(MIN_PROBE_BUDGET_MS, action)?;
     let (_, jar_path) = ensure_launcher_jar()?;
     let mut cmd = Command::new("java")
         .arg("-cp")
@@ -316,6 +345,12 @@ fn run_launcher_action_captured(
     fallback_err: &str,
     max_bytes: u32,
 ) -> Result<String, Error> {
+    let min_budget = if matches!(action, "build" | "download-tomcat") {
+        MIN_BUILD_BUDGET_MS
+    } else {
+        MIN_PROBE_BUDGET_MS
+    };
+    ensure_call_budget(min_budget, action)?;
     let (_, jar_path) = ensure_launcher_jar()?;
     let mut cmd = Command::new("java")
         .arg("-cp")
